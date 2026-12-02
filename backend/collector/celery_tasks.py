@@ -496,3 +496,22 @@ def run_backtest_experiment(self: LogAwareTask, experiment_id: int) -> dict[str,
 
     loop = self._ensure_loop()
     return loop.run_until_complete(_execute())
+
+
+@app.task(
+    bind=True,
+    name="collector.celery_tasks.analyze_backtest_experiment",
+    soft_time_limit=600,
+    time_limit=660,
+)
+def analyze_backtest_experiment(self: LogAwareTask, experiment_id: int) -> dict[str, Any]:
+    """离线洞察分析：评分+逐日摘要 → LLM 结构化问题清单（方案 #12 §4.5）。"""
+    configure_logging()
+
+    async def _execute() -> dict[str, Any]:
+        from app.services.backtest.insights import analyze_experiment
+
+        return await analyze_experiment(experiment_id)
+
+    loop = self._ensure_loop()
+    return loop.run_until_complete(_execute())

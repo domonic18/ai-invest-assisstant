@@ -52,6 +52,7 @@ class BacktestExperimentCreate(CamelModel):
     window_start: date | None = None
     window_end: date | None = None
     hypothesis: str | None = None
+    repeat: int = 1  # N 次重放（LLM 非确定性，取指标分布）
 
 
 class BacktestExperimentCreateResponse(CamelModel):

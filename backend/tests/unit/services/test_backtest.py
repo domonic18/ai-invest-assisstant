@@ -169,3 +169,47 @@ class TestScorePlansPnl:
         out = await _score_plans(bt, public, (date(2026, 10, 12), date(2026, 10, 12)))
         assert out["items"][0]["actual"] == "no_bar"
         assert out["no_bar"] == 1
+
+
+@pytest.mark.unit
+class TestInsightPrompt:
+    def test_build_prompt_contains_payload(self) -> None:
+        from datetime import date as date_cls
+
+        from app.services.backtest.insights import _build_prompt
+
+        class _Exp:
+            name = "t"
+            window_start = date_cls(2026, 9, 28)
+            window_end = date_cls(2026, 10, 20)
+            hypothesis = "h"
+            score_summary = {"predictions": {"hit": 1}, "plan_items": [{"id": 1}]}
+
+        class _Log:
+            trade_date = date_cls(2026, 9, 28)
+            step = "review"
+            metrics = {"cached": False}
+
+        prompt = _build_prompt(_Exp(), [_Log()])
+        assert "回测分析师" in prompt
+        assert '"window"' in prompt
+        assert '"plan_items"' in prompt
+        assert '"2026-09-28"' in prompt
+
+    def test_finding_model_roundtrip(self) -> None:
+        from app.services.backtest.insights import Finding, InsightExtraction
+
+        ex = InsightExtraction(
+            findings=[
+                Finding(
+                    phenomenon="顶部日加仓",
+                    evidence="9-29 双 Agent 买 002815",
+                    root_cause_hypothesis="计划提示词无 regime 约束",
+                    methodology_candidate="下降趋势期禁新开仓的硬门控",
+                    severity="high",
+                )
+            ],
+            summary="ok",
+        )
+        dumped = ex.model_dump()
+        assert dumped["findings"][0]["severity"] == "high"

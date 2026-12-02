@@ -3,8 +3,8 @@
 列表/详情只读；创建端点登记实验并派发 heavy 队列 celery 任务执行。
 """
 
-from datetime import date
-from typing import Annotated
+from datetime import date, timedelta
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
@@ -12,6 +12,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.dependencies import get_current_admin_user, get_db
 from app.models.backtest import BacktestBenchmark, BacktestDayLog, BacktestExperiment
+from app.models.kline import KlineDaily
+from app.models.market_trade_calendar import MarketTradeCalendar
 from app.schemas.backtest import (
     BacktestBenchmarkOut,
     BacktestDayLogOut,
@@ -124,3 +126,77 @@ async def create_experiment(
     return BacktestExperimentCreateResponse(
         experiment_id=exp.id, status="dispatched", celery_task_id=result.id
     )
+
+
+@router.post("/experiments/{experiment_id}/analyze")
+async def analyze_experiment_endpoint(
+    experiment_id: int,
+    session: Annotated[AsyncSession, Depends(get_db)],
+) -> dict[str, str]:
+    """派发离线洞察分析（heavy 队列），findings 落实验行。"""
+    exp = await session.get(BacktestExperiment, experiment_id)
+    if exp is None:
+        raise HTTPException(status_code=404, detail="experiment not found")
+    if exp.status != "done":
+        raise HTTPException(status_code=422, detail=f"实验未完成（status={exp.status}）")
+
+    from collector.celery_tasks import analyze_backtest_experiment
+
+    result = analyze_backtest_experiment.apply_async(args=[experiment_id], queue="collector.heavy")
+    return {"status": "dispatched", "celery_task_id": result.id}
+
+
+@router.get("/kline")
+async def get_kline(
+    session: Annotated[AsyncSession, Depends(get_db)],
+    stock_code: str = Query(max_length=12),
+    center_date: date = Query(),
+    span: int = Query(15, ge=3, le=60),
+) -> list[dict[str, Any]]:
+    """计划叠加图数据：center_date 前 span 至后 span 个交易日的日 K。"""
+    rows = (
+        (
+            await session.execute(
+                select(
+                    KlineDaily.stock_code,
+                    KlineDaily.trade_date,
+                    KlineDaily.open,
+                    KlineDaily.high,
+                    KlineDaily.low,
+                    KlineDaily.close,
+                )
+                .join(
+                    MarketTradeCalendar,
+                    (MarketTradeCalendar.calendar_date == KlineDaily.trade_date)
+                    & (MarketTradeCalendar.is_trading.is_(True))
+                    & (MarketTradeCalendar.market == "cn"),
+                )
+                .where(
+                    KlineDaily.stock_code == stock_code,
+                    KlineDaily.trade_date >= center_date - timedelta(days=span * 2),
+                    KlineDaily.trade_date <= center_date + timedelta(days=span * 2),
+                )
+                .order_by(KlineDaily.trade_date)
+            )
+        )
+        .mappings()
+        .all()
+    )
+    # 裁剪到 center 前后各 span 个交易日
+    before: list[Any] = [r for r in rows if r["trade_date"] <= center_date][-span:]
+    after: list[Any] = [r for r in rows if r["trade_date"] > center_date][:span]
+    keep = {r["trade_date"] for r in before + after}
+    out = []
+    for r in rows:
+        if r["trade_date"] not in keep:
+            continue
+        out.append(
+            {
+                "tradeDate": r["trade_date"].isoformat(),
+                "open": float(r["open"]) if r["open"] is not None else None,
+                "high": float(r["high"]) if r["high"] is not None else None,
+                "low": float(r["low"]) if r["low"] is not None else None,
+                "close": float(r["close"]) if r["close"] is not None else None,
+            }
+        )
+    return out
