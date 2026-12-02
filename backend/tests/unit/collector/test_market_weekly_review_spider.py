@@ -1,4 +1,4 @@
-"""周度行情复盘采集器契约测试（交易日/周期末门控、缓存映射、未就绪重试）。"""
+"""周度行情复盘采集器契约测试（交易日/周期末门控、force 强制通道、缓存映射、未就绪重试）。"""
 
 from datetime import date
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -21,9 +21,7 @@ _GENERATED = {
 
 
 def _collector() -> MarketWeeklyReviewCollector:
-    return MarketWeeklyReviewCollector(
-        {"source": "internal", "data_type": "market-weekly-review"}
-    )
+    return MarketWeeklyReviewCollector({"source": "internal", "data_type": "market-weekly-review"})
 
 
 def _patches(generate: AsyncMock, period_end: bool = True):
@@ -71,6 +69,30 @@ class TestMarketWeeklyReviewCollector:
             result = await _collector().run()
         assert result.status == CollectStatus.SKIPPED
         assert "不是本周最后一个交易日" in (result.message or "")
+        generate.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_force_bypasses_period_end(self) -> None:
+        generate = AsyncMock(return_value=dict(_GENERATED))
+        trading, latest, db, period_end, generate_patch = _patches(generate, period_end=False)
+        with trading, latest, db, period_end, generate_patch:
+            result = await _collector().run(force=True)
+        assert result.status == CollectStatus.SUCCESS
+        period_end.new.assert_not_awaited()
+        assert result.metadata["forced"] is True
+        assert generate.await_args.kwargs["force"] is True
+        assert generate.await_args.kwargs["regenerate"] is True
+
+    @pytest.mark.asyncio
+    async def test_force_does_not_bypass_trading_day_gate(self) -> None:
+        generate = AsyncMock()
+        with patch(
+            "collector.spiders.market_weekly_review.is_trading_day",
+            return_value=False,
+        ):
+            result = await _collector().run(force=True)
+        assert result.status == CollectStatus.SKIPPED
+        assert "不是交易日" in (result.message or "")
         generate.assert_not_awaited()
 
     @pytest.mark.asyncio
