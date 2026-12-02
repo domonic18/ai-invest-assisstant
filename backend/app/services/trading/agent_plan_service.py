@@ -374,6 +374,18 @@ async def generate_daily_plan(
                     prompt_out=prompt_holder,
                 )
                 output_holder["output"] = content.model_dump(mode="json")
+                from app.services.trading.agent_llm_snapshot import record_snapshot
+
+                await record_snapshot(
+                    session,
+                    trade_date=resolved,
+                    agent_key=agent.agent_key,
+                    scene=skill_id,
+                    model=llm_meta.get("model_name"),
+                    prompt=prompt_holder.get("prompt") or "",
+                    output=output_holder.get("output"),
+                    latency_ms=llm_meta.get("latency_ms"),
+                )
 
             dropped: list[str] = []
             price_violations: dict[str, str] = {}

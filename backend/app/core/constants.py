@@ -176,6 +176,7 @@ TASK_TYPE_DOMAIN: dict[str, str] = {
     "paper-trade-review": DOMAIN_TRADING,
     "agent-daily-plan": DOMAIN_TRADING,
     "agent-plan-calibration": DOMAIN_TRADING,
+    "memory-consolidation": DOMAIN_TRADING,
 }
 
 # MCP API Key 权限范围单一真相源：服务层校验、后台签发 schema 与 MCP 工具
