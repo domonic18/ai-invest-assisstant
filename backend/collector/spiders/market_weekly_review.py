@@ -33,9 +33,14 @@ class MarketWeeklyReviewCollector(BaseCollector):
         return True
 
     async def run(self, **kwargs: Any) -> CollectResult:
-        """周期末生成或复用周度行情复盘，并落 regime 周度主判。"""
+        """周期末生成或复用周度行情复盘，并落 regime 周度主判。
+
+        force=True（手动强制通道）跳过周期末门控并隐含 regenerate，
+        用于非周五的临时重判；周五自动调度不带该参数，行为不变。
+        """
         started_at = datetime.now(timezone.utc)
         trade_date = kwargs.get("trade_date") or latest_trading_day()
+        force = bool(kwargs.get("force"))
 
         if not is_trading_day(trade_date):
             return CollectResult(
@@ -48,7 +53,7 @@ class MarketWeeklyReviewCollector(BaseCollector):
             )
 
         async with AsyncSessionLocal() as session:
-            if not await is_period_end(session, "week", trade_date):
+            if not force and not await is_period_end(session, "week", trade_date):
                 return CollectResult(
                     source=self.source,
                     data_type=self.data_type,
@@ -61,7 +66,7 @@ class MarketWeeklyReviewCollector(BaseCollector):
         try:
             async with AsyncSessionLocal() as session:
                 result = await generate_weekly_review(
-                    session, trade_date=trade_date, regenerate=False
+                    session, trade_date=trade_date, regenerate=force, force=force
                 )
         except ReviewInputDataNotReadyError:
             # 不吞掉：交给 Celery 任务重试，等待本周复盘逐日落库。
@@ -89,6 +94,7 @@ class MarketWeeklyReviewCollector(BaseCollector):
             metadata={
                 "trade_date": result["trade_date"],
                 "cached": cached,
+                "forced": force,
                 "regime_action": result.get("regime_action"),
                 "phase": result.get("phase"),
                 "regime_id": result.get("regime_id"),

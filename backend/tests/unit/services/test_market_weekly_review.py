@@ -1,6 +1,6 @@
 """周度行情复盘生成器单测：transfer 证伪校验、周历窗口、门控与缓存/落库编排。"""
 
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from datetime import date, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -184,6 +184,147 @@ class TestGenerateWeeklyReviewGates:
                 await weekly_gen.generate_weekly_review(AsyncMock(), trade_date=_TRADE_DATE)
 
 
+class TestResolveForcedWindow:
+    @pytest.mark.asyncio
+    async def test_takes_last_five_trading_days(self) -> None:
+        rows = [
+            SimpleNamespace(calendar_date=date(2026, 11, 24), is_trading=True),
+            SimpleNamespace(calendar_date=date(2026, 11, 25), is_trading=True),
+            SimpleNamespace(calendar_date=date(2026, 11, 26), is_trading=True),
+            SimpleNamespace(calendar_date=date(2026, 11, 27), is_trading=True),
+            SimpleNamespace(calendar_date=date(2026, 11, 30), is_trading=True),
+            SimpleNamespace(calendar_date=date(2026, 12, 1), is_trading=True),
+            SimpleNamespace(calendar_date=date(2026, 12, 2), is_trading=True),
+        ]
+        with patch(
+            "app.repositories.market.trade_calendar_repository.get_range",
+            AsyncMock(return_value=rows),
+        ):
+            window = await weekly_gen.resolve_forced_window(AsyncMock(), date(2026, 12, 2))
+        assert window == [
+            date(2026, 11, 26),
+            date(2026, 11, 27),
+            date(2026, 11, 30),
+            date(2026, 12, 1),
+            date(2026, 12, 2),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_empty_calendar_falls_back_to_trade_date(self) -> None:
+        with patch(
+            "app.repositories.market.trade_calendar_repository.get_range",
+            AsyncMock(return_value=[]),
+        ):
+            window = await weekly_gen.resolve_forced_window(AsyncMock(), _TRADE_DATE)
+        assert window == [_TRADE_DATE]
+
+
+def _flow_mocks(run_structured: AsyncMock | None = None) -> tuple:
+    """force 路径共用编排 mocks：绕过门控后直达 LLM→落库→regime。"""
+    return (
+        patch(
+            "app.repositories.review.ai_analysis_repository.load_latest_success",
+            AsyncMock(return_value=None),
+        ),
+        _fake_lock(),
+        patch(
+            "app.agent.runtime.structured.run_structured",
+            run_structured or AsyncMock(return_value=_content()),
+        ),
+        patch(
+            "app.repositories.review.ai_analysis_repository.insert_result",
+            AsyncMock(return_value=42),
+        ),
+        patch.object(
+            market_regime, "apply_weekly_decision", AsyncMock(return_value=SimpleNamespace(id=9))
+        ),
+        patch(
+            "app.services.trading.agent_llm_snapshot.record_snapshot",
+            AsyncMock(),
+        ),
+    )
+
+
+class TestGenerateWeeklyReviewForce:
+    @pytest.mark.asyncio
+    async def test_force_bypasses_period_end_gate(self) -> None:
+        trading, period_end = _patch_gates(period_end=False)
+        with ExitStack() as stack:
+            for cm in (
+                trading,
+                period_end,
+                patch.object(weekly_gen, "resolve_forced_window", AsyncMock(return_value=_WINDOW)),
+                patch.object(
+                    weekly_gen,
+                    "collect_weekly_input",
+                    AsyncMock(return_value=(_payload(), _WINDOW)),
+                ),
+                *_flow_mocks(AsyncMock()),
+            ):
+                stack.enter_context(cm)
+            result = await weekly_gen.generate_weekly_review(
+                AsyncMock(), trade_date=_TRADE_DATE, force=True
+            )
+        assert result["forced"] is True
+        assert result["cached"] is False
+        assert result["regime_id"] == 9
+
+    @pytest.mark.asyncio
+    async def test_force_uses_rolling_window_override(self) -> None:
+        forced_days = [date(2026, 12, 2) - timedelta(days=i) for i in range(4, -1, -1)]
+        trading, period_end = _patch_gates(period_end=False)
+        collect = AsyncMock(return_value=(_payload(), forced_days))
+        with ExitStack() as stack:
+            for cm in (
+                trading,
+                period_end,
+                patch.object(
+                    weekly_gen, "resolve_forced_window", AsyncMock(return_value=forced_days)
+                ),
+                patch.object(weekly_gen, "collect_weekly_input", collect),
+                *_flow_mocks(AsyncMock()),
+            ):
+                stack.enter_context(cm)
+            await weekly_gen.generate_weekly_review(AsyncMock(), trade_date=_TRADE_DATE, force=True)
+        assert collect.await_args.kwargs["window_override"] == forced_days
+
+    @pytest.mark.asyncio
+    async def test_force_ignores_cache_and_regenerates(self) -> None:
+        cached_row = SimpleNamespace(
+            structured_output={
+                "trade_date": _TRADE_DATE.isoformat(),
+                "regime_decision": {"action": "maintain", "phase": "bull_trend"},
+            }
+        )
+        trading, period_end = _patch_gates()
+        run_structured = AsyncMock(return_value=_content())
+        load_latest = AsyncMock(return_value=cached_row)
+        with ExitStack() as stack:
+            for cm in (
+                trading,
+                period_end,
+                patch.object(weekly_gen, "resolve_forced_window", AsyncMock(return_value=_WINDOW)),
+                patch.object(
+                    weekly_gen,
+                    "collect_weekly_input",
+                    AsyncMock(return_value=(_payload(), _WINDOW)),
+                ),
+                *_flow_mocks(run_structured),
+                # load_latest 置于 _flow_mocks 之后（内层生效）：force 路径应完全绕开缓存读取
+                patch(
+                    "app.repositories.review.ai_analysis_repository.load_latest_success",
+                    load_latest,
+                ),
+            ):
+                stack.enter_context(cm)
+            result = await weekly_gen.generate_weekly_review(
+                AsyncMock(), trade_date=_TRADE_DATE, force=True
+            )
+        assert result["cached"] is False
+        run_structured.assert_awaited_once()
+        load_latest.assert_not_awaited()
+
+
 class TestGenerateWeeklyReviewFlow:
     @pytest.mark.asyncio
     async def test_window_without_daily_reviews_not_ready(self) -> None:
@@ -191,8 +332,11 @@ class TestGenerateWeeklyReviewFlow:
         with (
             trading,
             period_end,
-            patch.object(weekly_gen, "collect_weekly_input", AsyncMock(
-                side_effect=ReviewInputDataNotReadyError("窗口内无复盘"))),
+            patch.object(
+                weekly_gen,
+                "collect_weekly_input",
+                AsyncMock(side_effect=ReviewInputDataNotReadyError("窗口内无复盘")),
+            ),
         ):
             with pytest.raises(ReviewInputDataNotReadyError):
                 await weekly_gen.generate_weekly_review(AsyncMock(), trade_date=_TRADE_DATE)
@@ -210,8 +354,9 @@ class TestGenerateWeeklyReviewFlow:
         with (
             trading,
             period_end,
-            patch.object(weekly_gen, "collect_weekly_input",
-                         AsyncMock(return_value=(_payload(), _WINDOW))),
+            patch.object(
+                weekly_gen, "collect_weekly_input", AsyncMock(return_value=(_payload(), _WINDOW))
+            ),
             patch(
                 "app.repositories.review.ai_analysis_repository.load_latest_success",
                 AsyncMock(return_value=cached_row),
@@ -224,6 +369,7 @@ class TestGenerateWeeklyReviewFlow:
         assert result == {
             "trade_date": _TRADE_DATE.isoformat(),
             "cached": True,
+            "forced": False,
             "regime_action": "maintain",
             "phase": "bull_trend",
             "regime_id": None,
@@ -237,8 +383,9 @@ class TestGenerateWeeklyReviewFlow:
         with (
             trading,
             period_end,
-            patch.object(weekly_gen, "collect_weekly_input",
-                         AsyncMock(return_value=(_payload(), _WINDOW))),
+            patch.object(
+                weekly_gen, "collect_weekly_input", AsyncMock(return_value=(_payload(), _WINDOW))
+            ),
             patch(
                 "app.repositories.review.ai_analysis_repository.load_latest_success",
                 AsyncMock(return_value=None),
@@ -252,8 +399,9 @@ class TestGenerateWeeklyReviewFlow:
                 "app.repositories.review.ai_analysis_repository.insert_result",
                 AsyncMock(return_value=42),
             ) as insert_mock,
-            patch.object(market_regime, "apply_weekly_decision",
-                         AsyncMock(return_value=decision_row)) as apply_mock,
+            patch.object(
+                market_regime, "apply_weekly_decision", AsyncMock(return_value=decision_row)
+            ) as apply_mock,
             patch(
                 "app.services.trading.agent_llm_snapshot.record_snapshot",
                 AsyncMock(),
@@ -264,6 +412,7 @@ class TestGenerateWeeklyReviewFlow:
         assert result == {
             "trade_date": _TRADE_DATE.isoformat(),
             "cached": False,
+            "forced": False,
             "regime_action": "transfer",
             "phase": "range_bottom",
             "regime_id": 7,

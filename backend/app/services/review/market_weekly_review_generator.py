@@ -43,6 +43,8 @@ REVIEW_AGENT_KEY = "market-review"
 _INDEX_CODE = "sh000001"
 _INDEX_BARS_LIMIT = 30
 _AUCTION_FALLBACK_DAYS = 10
+#: 强制通道窗口：非周期末手动重判时回看最近 N 个交易日（而非残缺的 ISO 周）
+FORCE_WINDOW_DAYS = 5
 
 
 class WeeklyRegimeDecision(BaseModel):
@@ -53,12 +55,8 @@ class WeeklyRegimeDecision(BaseModel):
     )
     phase: str = Field(description="阶段大类；maintain 时沿用当前 regime 的 phase")
     phase_label: str = Field(description="阶段自由表述；maintain 时沿用当前表述")
-    confidence: float | None = Field(
-        description="判定置信度 0~1；证据充分且多维度互证时取高值"
-    )
-    evidence: list[str] = Field(
-        description="支撑判定的关键证据，逐条引用具体日期与数值"
-    )
+    confidence: float | None = Field(description="判定置信度 0~1；证据充分且多维度互证时取高值")
+    evidence: list[str] = Field(description="支撑判定的关键证据，逐条引用具体日期与数值")
     falsify_evidence: str | None = Field(
         description="仅 transfer 必填：证伪旧 regime 的证据，须引用具体日期+数值"
     )
@@ -96,9 +94,19 @@ async def resolve_week_window(session: AsyncSession, trade_date: date) -> list[d
     return week or [trade_date]
 
 
-def _index_week_stats(
-    bars: list[Any], window: list[date]
-) -> dict[str, Any] | None:
+async def resolve_forced_window(session: AsyncSession, trade_date: date) -> list[date]:
+    """强制通道窗口：截至 trade_date 的最近 ``FORCE_WINDOW_DAYS`` 个交易日（升序，含当日）。"""
+    from app.repositories.market import trade_calendar_repository
+
+    rows = await trade_calendar_repository.get_range(
+        session, trade_date - timedelta(days=45), trade_date
+    )
+    trading_days = [r.calendar_date for r in rows if r.is_trading]
+    window = trading_days[-FORCE_WINDOW_DAYS:]
+    return window or [trade_date]
+
+
+def _index_week_stats(bars: list[Any], window: list[date]) -> dict[str, Any] | None:
     """指数周度统计：周涨跌幅、周高低收、日均量能（窗口过滤后升序合成）。"""
     window_set = set(window)
     rows = [b for b in bars if b.trade_date in window_set]
@@ -124,7 +132,9 @@ def _index_week_stats(
 
 
 async def collect_weekly_input(
-    session: AsyncSession, trade_date: date
+    session: AsyncSession,
+    trade_date: date,
+    window_override: list[date] | None = None,
 ) -> tuple[dict[str, Any], list[date]]:
     """组装周度复盘输入切片；窗口内无大盘复盘时抛 ReviewInputDataNotReadyError。"""
     from app.repositories.market.kline_repository import fetch_daily_bars_multi
@@ -134,7 +144,7 @@ async def collect_weekly_input(
         regime_check_window,
     )
 
-    window = await resolve_week_window(session, trade_date)
+    window = window_override or await resolve_week_window(session, trade_date)
     daily_reviews = await market_review_window(session, window[0], window[-1])
     if not daily_reviews:
         raise ReviewInputDataNotReadyError(
@@ -185,8 +195,7 @@ async def collect_weekly_input(
         auction_trend: dict[str, Any] = {
             "dates": [d.isoformat() for d in auction.dates],
             "series": [
-                {"code": s.code, "name": s.name, "values": s.values}
-                for s in auction.series
+                {"code": s.code, "name": s.name, "values": s.values} for s in auction.series
             ],
         }
     except Exception:  # noqa: BLE001 — 竞价缺失降级空结构
@@ -256,11 +265,16 @@ async def generate_weekly_review(
     session: AsyncSession,
     trade_date: date | None = None,
     regenerate: bool = False,
+    force: bool = False,
 ) -> dict[str, Any]:
-    """周五盘后周度重判入口：生成（或读取缓存）周度复盘并落 regime 主判。
+    """周期末自动通道 / force 手动强制通道：生成（或读取缓存）周度复盘并落 regime 主判。
+
+    force=True 为手动强制通道：跳过周期末门控（交易日门控保留），窗口改用
+    最近 ``FORCE_WINDOW_DAYS`` 个交易日，并强制重算（regenerate 隐含为真），
+    用于非周五的临时重判——周五 20:10 自动调度路径不受影响。
 
     Returns:
-        {"trade_date", "cached", "regime_action", "phase", "regime_id"}
+        {"trade_date", "cached", "forced", "regime_action", "phase", "regime_id"}
         cached=True 表示命中契约哈希一致的缓存（regime 主判不重复落库，
         regime_id 为 None）。
 
@@ -274,18 +288,21 @@ async def generate_weekly_review(
     from app.services.trading.agent_llm_snapshot import record_snapshot
     from app.services.trading.agent_review_periods import is_period_end
 
+    regenerate = regenerate or force
+
     if trade_date is None:
         trade_date = await trade_calendar_service.resolve_latest_trade_date(session)
     if not await trade_calendar_service.is_trading_day(session, trade_date):
         raise ReviewInputDataNotReadyError(
             f"{trade_date.isoformat()} 不是交易日，周度复盘只对周期末交易日有效"
         )
-    if not await is_period_end(session, "week", trade_date):
+    if not force and not await is_period_end(session, "week", trade_date):
         raise ReviewInputDataNotReadyError(
             f"{trade_date.isoformat()} 不是本周最后一个交易日，周度重判只在周期末执行"
         )
 
-    payload, window = await collect_weekly_input(session, trade_date)
+    forced_window = await resolve_forced_window(session, trade_date) if force else None
+    payload, window = await collect_weekly_input(session, trade_date, window_override=forced_window)
     current_hash = input_hash(trade_date, window)
 
     if not regenerate:
@@ -294,6 +311,7 @@ async def generate_weekly_review(
             return {
                 "trade_date": trade_date.isoformat(),
                 "cached": True,
+                "forced": force,
                 "regime_action": (cached.get("regime_decision") or {}).get("action"),
                 "phase": (cached.get("regime_decision") or {}).get("phase"),
                 "regime_id": None,
@@ -304,15 +322,18 @@ async def generate_weekly_review(
         ttl=GENERATION_LOCK_TTL_SECONDS,
     ) as acquired:
         if not acquired:
-            cached = await _load_cached(session, trade_date, window)
-            if cached is not None:
-                return {
-                    "trade_date": trade_date.isoformat(),
-                    "cached": True,
-                    "regime_action": (cached.get("regime_decision") or {}).get("action"),
-                    "phase": (cached.get("regime_decision") or {}).get("phase"),
-                    "regime_id": None,
-                }
+            # regenerate（含 force 隐含）时缓存兜底无效：宁可报锁冲突也不静默复用旧结果
+            if not regenerate:
+                cached = await _load_cached(session, trade_date, window)
+                if cached is not None:
+                    return {
+                        "trade_date": trade_date.isoformat(),
+                        "cached": True,
+                        "forced": force,
+                        "regime_action": (cached.get("regime_decision") or {}).get("action"),
+                        "phase": (cached.get("regime_decision") or {}).get("phase"),
+                        "regime_id": None,
+                    }
             raise ReviewGenerationLockedError(
                 f"其他实例正在生成 {trade_date.isoformat()} 的周度行情复盘"
             )
@@ -381,6 +402,7 @@ async def generate_weekly_review(
         return {
             "trade_date": trade_date.isoformat(),
             "cached": False,
+            "forced": force,
             "regime_action": decision.action,
             "phase": decision.phase,
             "regime_id": regime_row.id,
