@@ -100,6 +100,21 @@ async def next_trading_day(session: AsyncSession, day: date) -> date | None:
     return row.calendar_date if row is not None else None
 
 
+async def advance_trading_days(session: AsyncSession, start: date, days: int) -> date | None:
+    """自 start 推进 days 个交易日（max_wait_days → valid_until 的统一换算口径）。
+
+    日历缺口（start 之后无日历覆盖）按自然日兜底——宁可早收口，不无限等待。
+    与预测台账 ``_resolve_verify_date`` 的推进口径一致（该处兜底为自然日 ×2）。
+    """
+    cursor = start
+    for _ in range(max(days, 0)):
+        nxt = await next_trading_day(session, cursor)
+        if nxt is None:
+            return start + timedelta(days=days)
+        cursor = nxt
+    return cursor
+
+
 async def regenerate_from_sina(session: AsyncSession, years: list[int] | None = None) -> int:
     """用新浪交易日历重建种子行（覆盖整年，含周末；人工覆盖行不回改）。
 

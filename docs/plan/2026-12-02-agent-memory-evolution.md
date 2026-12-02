@@ -73,14 +73,76 @@ collector_log / DB 为准，不阻塞机制上线。
 - 既有链路回归：market review / plan 生成相关单测全绿。
 - 门槛：backend `pytest` / `mypy` / `ruff` 全绿；`scripts/check_migration_idempotency.py` 通过。
 
-## 3. Phase 2 工作包概要（迭代 30，另行细化）
+## 3. Phase 2 工作包（迭代 30 实施细化）
 
-1. `agent_market_regime` 表 + 增量核对步骤（18:35 复盘新分区）；
-2. `skills/market-weekly-review/` 周度行情复盘（regime 重判 + 逐日结论串联，周五盘后，`is_period_end` 门控）；
-3. `agent_thesis` 表 + `agent_trade_plan` 扩展（thesis_id / valid_until / max_wait_days / pending）+ tick/尾盘/开盘前检查改造（`agent_intraday_service.py`）；
-4. 19:30 计划生成三步流程（`collect_plan_input` 输入重构 + prompt 纪律）+ 竞价数据接入（复盘工具清单 + SKILL.md）；
-5. 查询 API + 前端四份设计稿落地（/review 市场阶段评估与预测台账 tab、计划 tab 等待中、记忆 tab 增强、运行监控 tab）；
-6. `get_market_memory` 工具（regime + market_insight 记忆 + 命中率摘要）接入 `market_review_agent.py`。
+### W1 数据模型与迁移
+
+| 落点 | 内容 |
+|---|---|
+| `backend/app/models/agent_evolution.py` | `AgentMarketRegime`（phase/phase_label/started_at/status/evidence/transfer_conditions/confidence/source_review_id/prev_regime_id；partial unique 保证全局单 active）、`AgentThesis`（agent_key/direction/scope/target/rationale/invalidation_conditions/valid_until/status/invalidated_reason/source） |
+| `backend/app/models/agent_trading.py` | `AgentTradePlan` 扩列：`thesis_id`（可空）、`valid_until`、`max_wait_days`；状态机 docstring 增 `pending`（服务层维护，不加 DB CHECK，向后兼容） |
+| `docker/database/migrations/20261202b_agent_regime_thesis.sql` | 两张新表 + trade_plan 扩列 + 索引（expand-only 幂等）；collector_task 种子：`market_weekly_review_fri`（周五 `10 20 * * 5`）、`agent_plan_preopen`（`26 9 * * 1-5`） |
+
+### W2 Regime 服务与日度增量核对
+
+| 落点 | 内容 |
+|---|---|
+| `backend/app/services/trading/market_regime.py`（新） | `current_regime` / `apply_weekly_decision`（重判落库：maintain 更新 confidence，transfer 置 superseded + 新建 active 行）/ `daily_check`（对照 transfer_conditions 的结构化核对，写 `ai_analysis_result` skill_id=`market-regime-check`，输出 maintain/warn/suggest_transfer） |
+| `backend/app/services/trading/prediction_ledger.py` | `run_daily_loop` 增第三步 `regime_check`（同 fail-soft 约定；量能/广度等事实输入复用 `prediction_metrics` 数据源） |
+
+- 日度**只核对不重判**（arch §5.2）：LLM 输入 = 当前 regime + transfer_conditions + 当日核心事实，输出 stance + 理由；周度重判才改状态。
+
+### W3 get_market_memory 工具
+
+| 落点 | 内容 |
+|---|---|
+| `backend/app/agent/tools/market_tools.py` | 新增 `get_market_memory`：纯读规则拼装 = 当前 regime（phase/存续天数/转移条件余量）+ market_insight 域 active 记忆 TopN + 近 30 日预测分类型命中率摘要 |
+| `backend/app/agent/skills/market_review_agent.py` | 工具清单注册 |
+| `skills/market-daily-review/SKILL.md` | allowed-tools 增补 + 分析流程「步骤 0：先调用 get_market_memory」 |
+
+### W4 Thesis 生命周期与计划跨日存续
+
+| 落点 | 内容 |
+|---|---|
+| `backend/app/services/trading/agent_thesis_service.py`（新） | `active_theses` / `expire_overdue`（valid_until 过期 → expired）/ `invalidate`（必须显式理由） |
+| `backend/app/services/trading/agent_intraday_service.py` | tick 触发范围扩为 `status IN (active, pending) AND 未超 valid_until`；尾盘强检改**条件过期**：带 thesis/max_wait_days 的计划未触发 → `pending`（valid_until = plan_date + max_wait_days），纯日内计划行为不变 |
+| `backend/app/services/trading/agent_plan_preopen.py`（新） | 开盘前预检（确定性规则，无 LLM）：超 valid_until / 关联 thesis 已失效的挂起计划 → expired + 理由 |
+| `backend/collector/spiders/agent_plan_preopen.py`（新）+ specs | TaskSpec `agent-plan-preopen`（internal，09:26） |
+
+- 兼容红线（arch §13）：无 thesis_id / 无 max_wait_days 的计划一律视为日内计划，行为与现状完全一致。
+
+### W5 19:30 计划生成三步流程 + 输入重构
+
+| 落点 | 内容 |
+|---|---|
+| `backend/app/services/trading/agent_plan_input.py` | 新增输入区块：当前 regime、挂起 thesis 及其计划全景（标的/触发条件/已等待天数/现价距离）、竞价序列（5 日）、price_anchors 6 根 → 20 根 + 20 日高低点位；`_active_memories` 增 domain 列（双域各自配额注入） |
+| `skills/trading-default/prompt.yaml`（及其余 trading-*） | system_prompt 增三步纪律：① regime 复核（与 18:35 互证）② thesis 生命周期（延续/作废必须显式理由）③ 战术计划（默认继承、作废必须理由）；输出契约增 regime_check / thesis_reviews / theses 块，plan 增 thesis_ref / max_wait_days |
+| `backend/app/services/trading/agent_plan_service.py` | 输出契约扩展解析：thesis 落库（新建/延续/作废写 invalidated_reason）、plan 挂 thesis_id 与 valid_until，regime_check 结论与 18:35 核对互证留痕 |
+
+### W6 周度行情复盘（周五盘后）
+
+| 落点 | 内容 |
+|---|---|
+| `skills/market-weekly-review/`（新） | SKILL.md + prompt.yaml：输入=窗口逐日复盘结构化结论串联 + 周 K + 板块轮动 + 竞价序列；输出两分区 = regime 重判（延续/转移，转移须引用证伪证据 + 新 transfer_conditions）+ 走势结构叙事 |
+| `backend/app/services/review/market_weekly_review_generator.py`（新） | 输入串联（改用窗口内逐日 market-daily-review 的 structured_output）、调用、落库（ai_analysis_result skill_id=`market-weekly-review`）、regime 决策交 `market_regime.apply_weekly_decision` |
+| `backend/collector/spiders/market_weekly_review.py`（新）+ specs | TaskSpec `market-weekly-review`（internal，queue=heavy，`is_last_trading_day_of_week` 门控非周期末 SKIPPED） |
+
+### W7 查询 API 与前端（挂现有页，无新路由）
+
+| 落点 | 内容 |
+|---|---|
+| `backend/app/api/v1/market.py` | `GET /market/regime`（当前 + 近期演化链 + 当日核对 stance）、`GET /market/predictions`（台账分页 + 分类型命中率摘要）——复盘页全员可读 |
+| `web/src/pages/Dashboard`（复盘页） | 「市场阶段评估」板块（当前 regime + 存续天数 + 转移条件 + 当日核对 stance）、「昨日预测回看」摘要条、预测台账 tab |
+| `web/src/pages/TradingAgent/PlanPanel.tsx` | 「等待中」状态徽标 + valid_until / 已等待天数展示 |
+| `web/src/pages/TradingAgent/AgentMemoryPanel.tsx` | 域（交易纪律 / 市场洞察）筛选与标注 |
+
+- 运行监控 tab 最小版（进化链路当日应跑实跑状态）随 Phase 3 外环审核流一并细化，本迭代先交付 collector 健康页既有口径。
+
+### W8 测试与验收
+
+- 单测：regime 单 active 约束与重判落库、日度核对三种 stance、thesis 过期/作废、tick pending 触发、尾盘条件过期 vs 日内计划不变、开盘前预检、周度生成器输入串联与门控、API 契约。
+- 场景回放验收（arch §12）：11-30 回踩类计划在 12-01 存活为 pending 且可触发。
+- 门槛：backend `pytest` / `mypy` / `ruff` 全绿；迁移幂等检查通过；web `tsc` 构建通过。
 
 ## 4. Phase 3 工作包概要（视数据积累排期）
 

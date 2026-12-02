@@ -611,7 +611,11 @@ class TradingAgentPlanResponse(CamelModel):
     """计划版本号：盘中校准 adjust 生效即自增（§11.5）。"""
     triggered_cl_ord_id: str | None = None
     invalid_reason: str | None = None
-    """status='invalid' 时的死单原因（首 tick 计划体检判定的结构性脱锚）。"""
+    """status='invalid' 时的死单原因；pending 计划被收口为 expired 时为跨日超期/主张失效说明。"""
+    thesis_id: int | None = None
+    """意图挂载：所属 thesis（跨日等待中的 pending 计划多有挂载）。"""
+    valid_until: date | None = None
+    """跨日等待截止日（pending 计划超此日未触发 → expired）。"""
 
 
 class TradingAgentPlanAmendmentResponse(CamelModel):
@@ -758,6 +762,10 @@ class AgentMemoryResponse(CamelModel):
     body: str
     source: str
     status: str
+    domain: str = "trading_discipline"
+    """记忆域：trading_discipline（交易纪律）/ market_insight（市场洞察，候选待转正）。"""
+    archived_reason: str | None = None
+    """status='archived' 时的停用原因（周度整理自动判定或人工填写）。"""
     source_result_id: int | None = None
     created_at: datetime
     updated_at: datetime

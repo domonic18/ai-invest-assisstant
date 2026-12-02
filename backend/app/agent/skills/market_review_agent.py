@@ -57,9 +57,11 @@ async def run_skill(
     from deepagents import create_deep_agent
 
     from app.agent.tools import (
+        get_auction_summary,
         get_important_news,
         get_index_technical,
         get_limit_up_ladder,
+        get_market_memory,
         get_market_overview,
         get_sector_anomaly,
         get_sector_overview,
@@ -82,7 +84,9 @@ async def run_skill(
         agent = create_deep_agent(
             model=build_langchain_model(cfg),
             tools=[
+                get_market_memory,
                 get_market_overview,
+                get_auction_summary,
                 get_limit_up_ladder,
                 get_index_technical,
                 get_sector_overview,

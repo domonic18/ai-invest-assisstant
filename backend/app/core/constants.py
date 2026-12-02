@@ -156,6 +156,7 @@ TASK_TYPE_DOMAIN: dict[str, str] = {
     "research-report": DOMAIN_FUNDAMENTAL,
     # AI
     "market-daily-review": DOMAIN_AI,
+    "market-weekly-review": DOMAIN_AI,
     "limit-up-ai-review": DOMAIN_AI,
     "stock-daily-analysis": DOMAIN_AI,
     "chain-refresh": DOMAIN_AI,
@@ -176,6 +177,7 @@ TASK_TYPE_DOMAIN: dict[str, str] = {
     "paper-trade-review": DOMAIN_TRADING,
     "agent-daily-plan": DOMAIN_TRADING,
     "agent-plan-calibration": DOMAIN_TRADING,
+    "agent-plan-preopen": DOMAIN_TRADING,
     "memory-consolidation": DOMAIN_TRADING,
 }
 

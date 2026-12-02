@@ -78,6 +78,21 @@ SPECS: tuple[TaskSpec, ...] = (
         converters={"trade_date": date.fromisoformat},
     ),
     TaskSpec(
+        name="agent-plan-preopen",
+        label="交易计划开盘前预检",
+        description=(
+            "09:26（开盘前）确定性预检：pending 计划超 valid_until 或关联 thesis "
+            "已失效 → expired，active thesis 超期 → expired（纯规则无 LLM，幂等）"
+        ),
+        data_type="agent-plan-preopen",
+        collectors={
+            "internal": "collector.spiders.agent_plan_preopen:AgentPlanPreopenCollector",
+        },
+        queue="batch",
+        run_params=("trade_date",),
+        converters={"trade_date": date.fromisoformat},
+    ),
+    TaskSpec(
         name="memory-consolidation",
         label="盘后记忆整理（sleep-time）",
         description=(

@@ -20,7 +20,7 @@ from typing import Any
 
 import structlog
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -255,11 +255,12 @@ async def run_daily_loop(
     contents: dict[str, str],
     review_ref: int | None = None,
 ) -> dict[str, Any]:
-    """每日闭环：先结算到期预测，再登记当日预测。整体 fail-soft。
+    """每日闭环：先结算到期预测，再登记当日预测，最后 regime 增量核对。
 
-    任何一步失败只记日志并回传 error 键，绝不阻塞复盘主链路。
+    三步互相独立、整体 fail-soft：任何一步失败只记日志并回传 error 键，
+    绝不阻塞复盘主链路。
     """
-    result: dict[str, Any] = {"settle": None, "register": None}
+    result: dict[str, Any] = {"settle": None, "register": None, "regime": None}
     try:
         result["settle"] = await settle_due_predictions(session, settle_date=trade_date)
     except Exception as exc:  # noqa: BLE001
@@ -280,6 +281,17 @@ async def run_daily_loop(
             error=f"{type(exc).__name__}: {exc}",
         )
         result["register_error"] = f"{type(exc).__name__}: {exc}"[:500]
+    try:
+        from app.services.trading.market_regime import run_daily_regime_check
+
+        result["regime"] = await run_daily_regime_check(session, trade_date=trade_date)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "regime_check_loop_failed",
+            trade_date=trade_date.isoformat(),
+            error=f"{type(exc).__name__}: {exc}",
+        )
+        result["regime_error"] = f"{type(exc).__name__}: {exc}"[:500]
     return result
 
 
@@ -290,8 +302,10 @@ async def list_ledger(
     start_date: date | None = None,
     end_date: date | None = None,
     status: str | None = None,
+    limit: int | None = None,
+    offset: int = 0,
 ) -> list[AgentPredictionLedger]:
-    """台账查询（Phase 2 前端预测台账 tab 的数据源）。"""
+    """台账查询（web 预测台账 tab 数据源，trade_date 倒序 + id 稳定序）。"""
     stmt = select(AgentPredictionLedger).where(AgentPredictionLedger.agent_key == agent_key)
     if start_date is not None:
         stmt = stmt.where(AgentPredictionLedger.trade_date >= start_date)
@@ -300,7 +314,30 @@ async def list_ledger(
     if status is not None:
         stmt = stmt.where(AgentPredictionLedger.status == status)
     stmt = stmt.order_by(AgentPredictionLedger.trade_date.desc(), AgentPredictionLedger.id)
+    if offset:
+        stmt = stmt.offset(offset)
+    if limit is not None:
+        stmt = stmt.limit(limit)
     return list((await session.execute(stmt)).scalars().all())
+
+
+async def count_ledger(
+    session: AsyncSession,
+    *,
+    agent_key: str = AGENT_KEY,
+    start_date: date | None = None,
+    end_date: date | None = None,
+    status: str | None = None,
+) -> int:
+    """台账计数（分页 total，过滤条件与 list_ledger 一致）。"""
+    stmt = select(AgentPredictionLedger.id).where(AgentPredictionLedger.agent_key == agent_key)
+    if start_date is not None:
+        stmt = stmt.where(AgentPredictionLedger.trade_date >= start_date)
+    if end_date is not None:
+        stmt = stmt.where(AgentPredictionLedger.trade_date <= end_date)
+    if status is not None:
+        stmt = stmt.where(AgentPredictionLedger.status == status)
+    return int(await session.scalar(select(func.count()).select_from(stmt.subquery())) or 0)
 
 
 async def hit_rate_by_category(

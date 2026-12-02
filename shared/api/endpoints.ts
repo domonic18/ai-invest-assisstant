@@ -133,6 +133,8 @@ export const ENDPOINTS = {
     sectors: `${API_BASE}/market/sectors`,
     aiReview: `${API_BASE}/market/ai-review`,
     aiReviewDates: `${API_BASE}/market/ai-review/dates`,
+    regime: `${API_BASE}/market/regime`,
+    predictions: `${API_BASE}/market/predictions`,
     globalIndices: `${API_BASE}/market/global-indices`,
     globalIndexHistory: `${API_BASE}/market/global-index-history`,
     globalIndexKline: `${API_BASE}/market/global-indices/kline`,

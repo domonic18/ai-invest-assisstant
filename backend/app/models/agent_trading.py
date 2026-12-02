@@ -71,6 +71,11 @@ class AgentTradePlan(Base):
     状态机：active → triggered（已触发下单）→ executed（已成交）/ failed
     （委托未成交：撤单/拒单）/ expired（当日未触发）/ cancelled（人工取消）
     / invalid（首 tick 体检判定的结构性脱锚死单）。
+
+    跨日存续（方案 #11 §6.2/§13）：带 thesis_id 或 max_wait_days 的计划尾盘
+    未触发 → pending（等待触发），可跨日直至 valid_until；pending 仍可被
+    tick 触发。无 thesis_id 且无 max_wait_days 的计划视为日内计划，行为与
+    历史完全一致（尾盘 expired）。
     """
 
     __tablename__ = "agent_trade_plan"
@@ -83,6 +88,7 @@ class AgentTradePlan(Base):
             name="uq_agent_trade_plan_agent_date_code_type",
         ),
         Index("idx_agent_trade_plan_status", "status", "plan_date"),
+        Index("idx_agent_trade_plan_valid_until", "status", "valid_until"),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
@@ -105,8 +111,15 @@ class AgentTradePlan(Base):
     triggered_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
-    #: status='invalid' 时的死单原因（首 tick 计划体检判定的结构性脱锚）
+    #: 终态原因：status='invalid' 时为死单体检的结构性脱锚；pending 计划被
+    #: 预检/尾盘收口为 expired 时为跨日超期或关联主张失效的说明
     invalid_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    #: 意图挂载：所属 thesis（可空——无意图支撑的日内计划允许存在）
+    thesis_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    #: 跨日等待截止日（pending 计划超此日未触发 → expired）
+    valid_until: Mapped[date | None] = mapped_column(Date, nullable=True)
+    #: 最长等待交易日数（生成时与 valid_until 二选一或并用，服务层换算）
+    max_wait_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
     raw: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, nullable=False
