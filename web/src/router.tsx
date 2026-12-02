@@ -47,6 +47,12 @@ const UsageDashboard = lazy(() =>
   import('./pages/Admin/UsageDashboard/UsageDashboard').then((m) => ({ default: m.UsageDashboard })),
 )
 const AgentRuns = lazy(() => import('./pages/Admin/AgentRuns/AgentRuns').then((m) => ({ default: m.AgentRuns })))
+const BacktestExperiments = lazy(() =>
+  import('./pages/Admin/Backtest/BacktestExperiments').then((m) => ({ default: m.BacktestExperiments })),
+)
+const BacktestDetail = lazy(() =>
+  import('./pages/Admin/Backtest/BacktestDetail').then((m) => ({ default: m.BacktestDetail })),
+)
 const AgentRunDetail = lazy(() =>
   import('./pages/Admin/AgentRuns/AgentRunDetail').then((m) => ({ default: m.AgentRunDetail })),
 )
@@ -172,6 +178,9 @@ export const router = createBrowserRouter([
           // 会话管理（D35）：Agent 自动化任务执行轨迹列表 + 详情时间线
           { path: 'agent-runs', element: lazyEl(<AgentRuns />) },
           { path: 'agent-runs/:id', element: lazyEl(<AgentRunDetail />) },
+          // 回放回测（方案 #12）：历史窗口 Agent 行为实验列表 + 详情时间线
+          { path: 'backtest', element: lazyEl(<BacktestExperiments />) },
+          { path: 'backtest/:id', element: lazyEl(<BacktestDetail />) },
           { path: 'collector-channels', element: <Navigate to="/admin/collector?tab=channels" replace /> },
           { path: 'collector', element: lazyEl(<CollectorAdmin />) },
           { path: 'paper-trade', element: <Navigate to="/trading-agent?tab=accounts" replace /> },

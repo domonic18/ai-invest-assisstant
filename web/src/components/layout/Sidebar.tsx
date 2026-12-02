@@ -15,6 +15,7 @@ import {
   GlobalOutlined,
   HeatMapOutlined,
   MenuFoldOutlined,
+  ExperimentOutlined,
   MessageOutlined,
   MoneyCollectOutlined,
   MenuUnfoldOutlined,
@@ -129,6 +130,8 @@ const ADMIN_MENU_ITEMS: MenuItem[] = [
   { key: '/admin/collector', icon: <PlayCircleOutlined />, label: '采集管理' },
   // 会话管理（D35）：交易 Agent 自动化任务执行轨迹（输入/KB/LLM/落库全过程）
   { key: '/admin/agent-runs', icon: <MessageOutlined />, label: '会话管理' },
+  // 回放回测（方案 #12）：历史窗口回放实验（跑/评/学/验）
+  { key: '/admin/backtest', icon: <ExperimentOutlined />, label: '回放回测' },
   { key: '/admin/social-tracking', icon: <WeiboOutlined />, label: '社媒追踪' },
 ]
 
