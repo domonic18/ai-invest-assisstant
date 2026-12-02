@@ -17,6 +17,22 @@ SPECS: tuple[TaskSpec, ...] = (
         converters={"trade_date": date.fromisoformat},
     ),
     TaskSpec(
+        name="market-weekly-review",
+        label="大盘周度行情复盘（regime 重判）",
+        description=(
+            "周五盘后 20:10 串联本周逐日复盘结论/regime 日度核对/指数周 K/板块轮动，"
+            "输出市场阶段周度重判（transfer 须证伪证据）与走势叙事（方案 #11 §5.2）；"
+            "日度只预警，周度重判是 regime 唯一主判入口"
+        ),
+        data_type="market-weekly-review",
+        collectors={
+            "internal": "collector.spiders.market_weekly_review:MarketWeeklyReviewCollector",
+        },
+        queue="heavy",
+        run_params=("trade_date",),
+        converters={"trade_date": date.fromisoformat},
+    ),
+    TaskSpec(
         name="limit-up-ai-review",
         label="涨停AI归因",
         description="定时对涨停股做 AI 归因分析，输出上涨驱动逻辑",

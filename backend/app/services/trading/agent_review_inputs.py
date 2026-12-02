@@ -188,3 +188,67 @@ async def market_review_optional(session: AsyncSession, trade_date: date) -> dic
     except ReviewInputDataNotReadyError:
         return None
     return review.get("sections") or review
+
+
+async def _skill_structured_window(
+    session: AsyncSession, skill_id: str, start: date, end: date
+) -> list[dict[str, Any]]:
+    """窗口内某 skill 每交易日的最新 success 结构化输出（按日升序串联）。
+
+    同一交易日可能存在多条（regenerate/跨契约版本），按 created_at 升序
+    遍历后字典覆盖即自然取最新；JSONB trade_date 字符串比较对 ISO 日期安全。
+    """
+    from app.models.ai_analysis_result import AiAnalysisResult
+
+    rows = (
+        (
+            await session.execute(
+                select(AiAnalysisResult.structured_output)
+                .where(
+                    AiAnalysisResult.skill_id == skill_id,
+                    AiAnalysisResult.status == "success",
+                    AiAnalysisResult.structured_output["trade_date"]
+                    .as_string()
+                    .between(start.isoformat(), end.isoformat()),
+                )
+                .order_by(AiAnalysisResult.created_at.asc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    by_date: dict[str, dict[str, Any]] = {}
+    for structured in rows:
+        key = str((structured or {}).get("trade_date") or "")
+        if key:
+            by_date[key] = structured or {}
+    return [by_date[k] for k in sorted(by_date)]
+
+
+async def market_review_window(
+    session: AsyncSession, start: date, end: date
+) -> list[dict[str, Any]]:
+    """窗口内逐日大盘复盘结构化结论串联（周度行情复盘主输入；缺失日跳过）。"""
+    rows = await _skill_structured_window(session, "market-daily-review", start, end)
+    return [
+        {"trade_date": row["trade_date"], "sections": row.get("sections") or row}
+        for row in rows
+    ]
+
+
+async def regime_check_window(
+    session: AsyncSession, start: date, end: date
+) -> list[dict[str, Any]]:
+    """窗口内逐日 regime 增量核对结论串联（周度重判的互证证据链）。"""
+    from app.services.trading.market_regime import REGIME_CHECK_SKILL_ID
+
+    rows = await _skill_structured_window(session, REGIME_CHECK_SKILL_ID, start, end)
+    return [
+        {
+            "trade_date": row.get("trade_date"),
+            "stance": row.get("stance"),
+            "rationale": row.get("rationale"),
+            "triggered_condition": row.get("triggered_condition"),
+        }
+        for row in rows
+    ]

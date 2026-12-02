@@ -40,12 +40,14 @@ logger = structlog.get_logger(__name__)
 _ANOMALY_TOP_N = 10
 #: 人工移出清单回看窗口（天）——超过后允许重新候选
 _MANUAL_REMOVED_WINDOW_DAYS = 14
-#: agent 经验记忆注入条数上限
-_MEMORY_TOP_N = 20
-#: 锚点日 K 根数（末 5 根收盘算 MA5，再留一根昨收）
-_ANCHOR_BAR_LIMIT = 6
+#: agent 经验记忆单域注入条数上限（trading_discipline 与 market_insight 各自配额）
+_MEMORY_TOP_N_PER_DOMAIN = 10
+#: 锚点日 K 根数（ma5/ma10/ma20 + 20 日高低点位，方案 #11 §6.3 由 6 根扩为 20 根）
+_ANCHOR_BAR_LIMIT = 20
 #: 新浪日 K 单标的现拉超时（秒）——超时按缺失处理，不阻塞计划生成
 _ANCHOR_FETCH_TIMEOUT_SECONDS = 30.0
+#: 竞价成交额趋势回看交易日数（开盘前资金活跃度）
+_AUCTION_DAYS = 5
 #: 长线三支柱：趋势筛选候选条数上限
 _LONG_TERM_TOP_N = 30
 #: 长线三支柱：产业链提醒（全行业合流）注入条数上限
@@ -120,17 +122,31 @@ async def _manual_removed_codes(
 
 
 def _anchors_from_bars(bars: list[Any]) -> dict[str, Any] | None:
-    """升序日 K 序列 → 价格锚点（close/prev_close/ma5）；无收盘价返回 None。
+    """升序日 K 序列 → 价格锚点（close/prev_close/均线族/20 日高低点）。
 
-    ma5 需满 5 根收盘，不足为 None（prompt 按可用锚点推导，缺项不许编）。
+    ma5/ma10/ma20 需满对应根数收盘，不足为 None；high_20/low_20 取现有
+    K 线的 20 日极值（不足 20 根时为已覆盖区间的极值，bars_used 标注根数）。
+    无收盘价返回 None（prompt 按可用锚点推导，缺项不许编）。
     """
     closes = [float(bar.close) for bar in bars if bar.close is not None]
     if not closes:
         return None
+    highs = [float(bar.high) for bar in bars if bar.high is not None]
+    lows = [float(bar.low) for bar in bars if bar.low is not None]
+
+    def _ma(n: int) -> float | None:
+        window = closes[-n:]
+        return round(sum(window) / len(window), 4) if len(window) >= n else None
+
     return {
         "close": closes[-1],
         "prev_close": closes[-2] if len(closes) >= 2 else None,
-        "ma5": round(sum(closes[-5:]) / len(closes[-5:]), 4) if len(closes) >= 5 else None,
+        "ma5": _ma(5),
+        "ma10": _ma(10),
+        "ma20": _ma(20),
+        "high_20": max(highs) if highs else None,
+        "low_20": min(lows) if lows else None,
+        "bars_used": len(closes),
         "last_bar_date": bars[-1].trade_date.isoformat(),
     }
 
@@ -140,10 +156,22 @@ def _anchor_from_rows(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
     closes = [float(row["close"]) for row in rows if row.get("close") is not None]
     if not closes:
         return None
+    highs = [float(row["high"]) for row in rows if row.get("high") is not None]
+    lows = [float(row["low"]) for row in rows if row.get("low") is not None]
+
+    def _ma(n: int) -> float | None:
+        window = closes[-n:]
+        return round(sum(window) / len(window), 4) if len(window) >= n else None
+
     return {
         "close": closes[-1],
         "prev_close": closes[-2] if len(closes) >= 2 else None,
-        "ma5": round(sum(closes[-5:]) / len(closes[-5:]), 4) if len(closes) >= 5 else None,
+        "ma5": _ma(5),
+        "ma10": _ma(10),
+        "ma20": _ma(20),
+        "high_20": max(highs) if highs else None,
+        "low_20": min(lows) if lows else None,
+        "bars_used": len(closes),
         "last_bar_date": rows[-1]["trade_date"].isoformat(),
     }
 
@@ -272,29 +300,183 @@ async def _local_positions(session: AsyncSession, account_id: int) -> list[dict[
 
 
 async def _active_memories(session: AsyncSession, agent_key: str) -> list[dict[str, Any]]:
-    """agent 经验记忆 active 条目（复盘沉淀 + 手动沉淀，停用条目不注入）。"""
+    """agent 经验记忆 active 条目，双域各自配额注入（方案 #11 §4.2）。
+
+    domain=trading_discipline（交易纪律/方法/教训）与 domain=market_insight
+    （市场洞察，复盘沉淀）分别取 Top-N——市场洞察不挤占交易纪律配额；
+    停用（archived）与候选（candidate）条目不注入。
+    """
     from sqlalchemy import text
 
+    items: list[dict[str, Any]] = []
     # SAVEPOINT 隔离：表缺失等失败只回滚到保存点，避免外层事务进入 aborted 态
     try:
         async with session.begin_nested():
-            rows = await session.execute(
-                text(
-                    "SELECT title, body, mem_type FROM agent_memory "
-                    "WHERE agent_key = :agent_key AND status = 'active' "
-                    "ORDER BY updated_at DESC LIMIT :n"
-                ),
-                {"agent_key": agent_key, "n": _MEMORY_TOP_N},
-            )
-            items = [
-                {"title": r.title, "body": r.body, "mem_type": r.mem_type}
-                for r in rows.mappings().all()
-            ]
+            for domain in ("trading_discipline", "market_insight"):
+                rows = await session.execute(
+                    text(
+                        "SELECT title, body, mem_type, domain FROM agent_memory "
+                        "WHERE agent_key = :agent_key AND status = 'active' "
+                        "AND domain = :domain "
+                        "ORDER BY updated_at DESC LIMIT :n"
+                    ),
+                    {"agent_key": agent_key, "domain": domain, "n": _MEMORY_TOP_N_PER_DOMAIN},
+                )
+                items.extend(
+                    {
+                        "title": r.title,
+                        "body": r.body,
+                        "mem_type": r.mem_type,
+                        "domain": r.domain,
+                    }
+                    for r in rows.mappings().all()
+                )
     except (OperationalError, ProgrammingError):
         # 批次 9 建 agent_memory 前表不存在（asyncpg UndefinedTable → ProgrammingError）；
         # 记忆注入是可选增强，任何取数失败都降级为空集，不阻塞每日计划。
         return []
     return items
+
+
+async def _regime_block(session: AsyncSession, trade_date: date) -> dict[str, Any] | None:
+    """当前市场阶段 + 最近一次日度核对结论（三步流程第一步的输入，无则 None）。"""
+    from app.services.trading import market_regime
+
+    regime = await market_regime.current_regime(session)
+    if regime is None:
+        return None
+    payload: dict[str, Any] = {
+        "regime_id": regime.id,
+        "phase": regime.phase,
+        "phase_label": regime.phase_label,
+        "started_at": regime.started_at.isoformat(),
+        "days_held": (trade_date - regime.started_at).days,
+        "transfer_conditions": regime.transfer_conditions,
+        "confidence": (
+            float(regime.confidence) if regime.confidence is not None else None
+        ),
+    }
+    check = await market_regime.latest_daily_check(session, trade_date=trade_date)
+    if check is not None:
+        payload["daily_check"] = {
+            "stance": check.get("stance"),
+            "rationale": check.get("rationale"),
+            "triggered_condition": check.get("triggered_condition"),
+        }
+    return payload
+
+
+async def _pending_thesis_rows(
+    session: AsyncSession, agent_key: str
+) -> tuple[list[Any], list[Any]]:
+    """挂起 thesis 行 + 名下计划行（active/pending），供全景标注与锚点宇宙扩容。"""
+    from app.models.agent_trading import AgentTradePlan
+    from app.services.trading import agent_thesis_service
+
+    theses = await agent_thesis_service.active_theses(session, agent_key=agent_key)
+    if not theses:
+        return [], []
+    plans = (
+        (
+            await session.execute(
+                select(AgentTradePlan)
+                .where(
+                    AgentTradePlan.agent_key == agent_key,
+                    AgentTradePlan.thesis_id.in_([t.id for t in theses]),
+                    AgentTradePlan.status.in_(["active", "pending"]),
+                )
+                .order_by(AgentTradePlan.plan_date.asc(), AgentTradePlan.id.asc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return theses, list(plans)
+
+
+def _pending_theses_payload(
+    theses: list[Any],
+    plans: list[Any],
+    trade_date: date,
+    anchors: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """thesis 行 + 计划行 → 全景 payload（已等待天数 / 现价距离标注）。"""
+    plans_by_thesis: dict[int, list[Any]] = {}
+    for plan in plans:
+        plans_by_thesis.setdefault(plan.thesis_id, []).append(plan)
+
+    payload: list[dict[str, Any]] = []
+    for thesis in theses:
+        thesis_plans = [
+            {
+                "plan_id": p.id,
+                "stock_code": p.stock_code,
+                "plan_type": p.plan_type,
+                "plan_date": p.plan_date.isoformat(),
+                "status": p.status,
+                "waited_days": (trade_date - p.plan_date).days,
+                "buy_zone_low": float(p.buy_zone_low) if p.buy_zone_low is not None else None,
+                "buy_zone_high": float(p.buy_zone_high) if p.buy_zone_high is not None else None,
+                "target_price": float(p.target_price) if p.target_price is not None else None,
+                "stop_loss": float(p.stop_loss),
+                "position_pct": float(p.position_pct),
+                "valid_until": p.valid_until.isoformat() if p.valid_until else None,
+                "latest_close": (
+                    anchors[p.stock_code]["close"] if p.stock_code in anchors else None
+                ),
+                "distance_to_buy_zone_pct": _distance_to_buy_zone(p, anchors),
+            }
+            for p in plans_by_thesis.get(thesis.id, [])
+        ]
+        payload.append(
+            {
+                "thesis_id": thesis.id,
+                "direction": thesis.direction,
+                "scope": thesis.scope,
+                "target": thesis.target,
+                "thesis": thesis.thesis,
+                "invalidation_conditions": (thesis.invalidation_conditions or {}).get(
+                    "conditions"
+                )
+                or [],
+                "valid_until": thesis.valid_until.isoformat() if thesis.valid_until else None,
+                "days_held": (trade_date - thesis.created_at.date()).days
+                if thesis.created_at
+                else None,
+                "plans": thesis_plans,
+            }
+        )
+    return payload
+
+
+def _distance_to_buy_zone(plan: Any, anchors: dict[str, dict[str, Any]]) -> float | None:
+    """现价相对 buy 触发位（区间上沿）的偏离 %：正=价在上沿上方（差多远才到），
+    负=已进入区间；sell/无锚点/无区间为 None。"""
+    if plan.plan_type != "buy" or plan.buy_zone_high is None:
+        return None
+    anchor = anchors.get(plan.stock_code)
+    close = anchor.get("close") if anchor else None
+    if not close:
+        return None
+    trigger = float(plan.buy_zone_high)
+    return round((float(close) - trigger) / trigger * 100, 2)
+
+
+async def _auction_recent(session: AsyncSession) -> dict[str, Any] | None:
+    """指数集合竞价成交额近 5 日趋势（开盘前资金活跃度，方案 #11 §6.3）。"""
+    from app.services.market import auction_service
+
+    try:
+        response = await auction_service.get_index_auction_trend(session, days=_AUCTION_DAYS)
+    except Exception as exc:  # noqa: BLE001 —— 竞价序列为可选增强，失败降级空
+        logger.warning("plan_input_auction_failed", error=str(exc))
+        return None
+    return {
+        "dates": [d.isoformat() for d in response.dates],
+        "series": [
+            {"code": s.code, "name": s.name, "values_yi": s.values} for s in response.series
+        ],
+    }
 
 
 async def _long_term_pillars(session: AsyncSession, trade_date: date) -> dict[str, Any]:
@@ -401,10 +583,11 @@ async def collect_plan_input(
 ) -> tuple[dict[str, Any], list[str]]:
     """组装指定 Agent 的 LLM 输入，返回 (输入 dict, 人工移出代码清单)。
 
-    传入 recorder 时按四步记录输入组装轨迹（D35 会话管理）：
+    传入 recorder 时按五步记录输入组装轨迹（D35 会话管理）：
     ``input.market_review``（复盘解读+涨停归因）→ ``input.kb_methodology``
     （方法论基座检索）→ ``input.context``（持仓/异动/记忆/人工移出）→
-    ``input.price_anchors``（候选价格锚点，无锚点标的剔除出计划宇宙）。
+    ``input.price_anchors``（候选价格锚点，无锚点标的剔除出计划宇宙）→
+    ``input.evolution``（regime 全景+竞价趋势+挂起 thesis 全景）。
     """
     review: dict[str, Any] | None = None
     attribution: dict[str, Any] | None = None
@@ -482,9 +665,12 @@ async def collect_plan_input(
         ):
             long_term_pillars = await _long_term_pillars(session, trade_date)
 
-    # 价格锚点（治幻觉价格）：无锚点标的从异动清单剔除（禁止出计划的宇宙）
+    # 价格锚点（治幻觉价格）：无锚点标的从异动清单剔除（禁止出计划的宇宙）；
+    # 挂起 thesis 名下计划标的先取行再并入锚点宇宙（跨日计划需要现价距离标注）
     anchors: dict[str, dict[str, Any]] = {}
     unanchored: list[str] = []
+    theses: list[Any] = []
+    thesis_plan_rows: list[Any] = []
     async with (
         recorder.step(
             "input.price_anchors",
@@ -498,6 +684,7 @@ async def collect_plan_input(
         if recorder
         else nullcontext()
     ):
+        theses, thesis_plan_rows = await _pending_thesis_rows(session, agent.agent_key)
         pillar_codes = [c["stock_code"] for c in (long_term_pillars or {}).get("candidates") or []]
         anchors, unanchored = await _price_anchors(
             session,
@@ -509,6 +696,7 @@ async def collect_plan_input(
                         positions=positions,
                     )
                     + pillar_codes
+                    + sorted({p.stock_code for p in thesis_plan_rows})
                 )
             ),
             trade_date,
@@ -519,6 +707,28 @@ async def collect_plan_input(
             long_term_pillars["candidates"] = [
                 c for c in long_term_pillars["candidates"] if c["stock_code"] not in set(unanchored)
             ]
+
+    # 演化输入（三步流程第一/二步素材，方案 #11 §6.3）：regime 全景 + 竞价
+    # 趋势 + 挂起 thesis 全景（已等待天数/现价距离由锚点标注）
+    market_regime_block: dict[str, Any] | None = None
+    auction_recent: dict[str, Any] | None = None
+    pending_theses: list[dict[str, Any]] = []
+    async with (
+        recorder.step(
+            "input.evolution",
+            "演化输入（regime 全景+竞价趋势+挂起 thesis 全景）",
+            payload_builder=lambda: {
+                "market_regime": market_regime_block,
+                "auction_recent": auction_recent,
+                "pending_theses": pending_theses,
+            },
+        )
+        if recorder
+        else nullcontext()
+    ):
+        market_regime_block = await _regime_block(session, trade_date)
+        auction_recent = await _auction_recent(session)
+        pending_theses = _pending_theses_payload(theses, thesis_plan_rows, trade_date, anchors)
 
     return (
         {
@@ -533,6 +743,9 @@ async def collect_plan_input(
             "methodology": methodology,
             "memories": memories,
             "long_term_pillars": long_term_pillars,
+            "market_regime": market_regime_block,
+            "pending_theses": pending_theses,
+            "auction_recent": auction_recent,
         },
         manual_removed,
     )

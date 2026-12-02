@@ -21,7 +21,12 @@ class PlanSelectionItem(BaseModel):
 
 
 class PlanTradePlanItem(BaseModel):
-    """交易计划条目（buy 必填买点区间；sell 必填止盈；两类均必填止损）。"""
+    """交易计划条目（buy 必填买点区间；sell 必填止盈；两类均必填止损）。
+
+    跨日存续（方案 #11 §6.2）：thesis_ref 挂战略意图（引用既有 thesis_id 的
+    字符串形式或 theses[].ref）；max_wait_days 声明最长等待交易日数——两者
+    显式输出 null 即日内计划（与历史行为完全一致，兼容红线）。
+    """
 
     stock_code: str
     plan_type: Literal["buy", "sell"]
@@ -32,6 +37,8 @@ class PlanTradePlanItem(BaseModel):
     stop_loss: float
     position_pct: float
     basis: str
+    thesis_ref: str | None
+    max_wait_days: int | None
 
     @field_validator("plan_type", mode="before")
     @classmethod
@@ -43,10 +50,48 @@ class PlanTradePlanItem(BaseModel):
         return value
 
 
+class RegimeCheckReview(BaseModel):
+    """第一步 regime 复核结论（与 18:35 日度核对互证，不直接改 regime 状态）。"""
+
+    stance: Literal["maintain", "warn", "suggest_transfer"]
+    rationale: str
+
+
+class ThesisReviewItem(BaseModel):
+    """第二步：对一条挂起 thesis 的生命周期表态（延续 / 作废，作废理由必填）。"""
+
+    thesis_id: int
+    action: Literal["maintain", "invalidate"]
+    reason: str
+
+
+class ThesisDraftItem(BaseModel):
+    """新建 thesis 草稿（第三步战术计划的前置意图，ref 供 plans.thesis_ref 引用）。"""
+
+    ref: str = Field(description="草稿引用键（如 new-1），供 plans[].thesis_ref 引用")
+    direction: Literal["long", "short", "neutral"]
+    scope: Literal["market", "sector", "stock"]
+    target: str | None = Field(description="板块名或个股代码；scope=market 时为 null")
+    thesis: str = Field(description="主张陈述：为什么、预期路径")
+    rationale: str = Field(description="依据：regime + 资金/建制证据（引用输入数据）")
+    invalidation_conditions: list[str] = Field(description="失效条件清单（逐条可核对）")
+    valid_until: str | None = Field(description="有效期截止日 ISO 日期；无则 null")
+    max_wait_days: int | None = Field(description="最长等待交易日数；无则 null")
+
+
 class AgentDailyPlanContent(BaseModel):
-    """每日计划结构化输出契约（ai_analysis_result.structured_output 形状）。"""
+    """每日计划结构化输出契约（ai_analysis_result.structured_output 形状）。
+
+    三步流程（方案 #11 §6.3）：regime 复核 → thesis 生命周期 → 战术计划，
+    同一次结构化输出内完成；计划延续性纪律「默认继承，作废必须显式理由」。
+    新增字段全 required（禁默认值铁律）；契约上线前的旧缓存快照由
+    ``agent_plan_service._load_cached`` 补键兼容。
+    """
 
     trade_date: str
+    regime_check: RegimeCheckReview
+    thesis_reviews: list[ThesisReviewItem]
+    theses: list[ThesisDraftItem]
     selections: list[PlanSelectionItem]
     plans: list[PlanTradePlanItem]
     stand_aside_reason: str | None = Field(
@@ -68,6 +113,14 @@ class AgentDailyPlanContent(BaseModel):
                 "selections 与 plans 均为空时必须给出 stand_aside_reason"
                 "（空仓观望原因），不许只交空数组"
             )
+        return self
+
+    @model_validator(mode="after")
+    def _theses_refs_unique(self) -> "AgentDailyPlanContent":
+        """新建 thesis 的 ref 不得重复（plans.thesis_ref 引用的唯一性前提）。"""
+        refs = [t.ref for t in self.theses]
+        if len(refs) != len(set(refs)):
+            raise ValueError("theses[].ref 存在重复引用键")
         return self
 
 

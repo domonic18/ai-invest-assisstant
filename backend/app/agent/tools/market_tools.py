@@ -168,6 +168,72 @@ async def get_auction_summary(days: int = 5) -> dict[str, Any]:
     return {"dates": dates, "series": series}
 
 
+_MARKET_INSIGHT_TOP_N = 10
+
+
+@tool
+async def get_market_memory() -> dict[str, Any]:
+    """获取市场阶段定位与历史经验（复盘分析必先调用）。
+
+    返回：当前市场阶段（phase/表述/已存续天数/转移条件）、最近一次日度核对结论、
+    市场洞察域记忆（已转正的规律性结论）、近 30 日预测分类型命中率摘要。
+    """
+    from sqlalchemy import select
+
+    from app.models.agent_trading import AgentMemory
+    from app.services.trading import market_regime, prediction_ledger
+
+    today = now_cn().date()
+    async with AsyncSessionLocal() as session:
+        regime = await market_regime.current_regime(session)
+        regime_payload: dict[str, Any] | None = None
+        if regime is not None:
+            regime_payload = {
+                "phase": regime.phase,
+                "phase_label": regime.phase_label,
+                "started_at": regime.started_at.isoformat(),
+                "days_held": (today - regime.started_at).days,
+                "transfer_conditions": regime.transfer_conditions,
+                "confidence": (
+                    float(regime.confidence) if regime.confidence is not None else None
+                ),
+            }
+
+        insight_rows = list(
+            (
+                await session.execute(
+                    select(AgentMemory)
+                    .where(
+                        AgentMemory.agent_key == "market-review",
+                        AgentMemory.domain == "market_insight",
+                        AgentMemory.status == "active",
+                    )
+                    .order_by(AgentMemory.updated_at.desc())
+                    .limit(_MARKET_INSIGHT_TOP_N)
+                )
+            ).scalars().all()
+        )
+        insights = [
+            {"title": r.title, "body": r.body, "mem_type": r.mem_type}
+            for r in insight_rows
+        ]
+
+        latest_check: dict[str, Any] | None = None
+        if regime is not None:
+            latest_check = await market_regime.latest_daily_check(
+                session,
+                trade_date=await trade_calendar_service.resolve_latest_trade_date(session),
+            )
+        hit_rate = await prediction_ledger.hit_rate_by_category(session, lookback_days=30)
+
+    return {
+        "regime": regime_payload,
+        "latest_daily_check": latest_check,
+        "market_insights": insights,
+        "prediction_hit_rate_30d": hit_rate,
+    }
+
+
 @tool
 async def get_trade_calendar() -> dict[str, Any]:
     """获取当前北京时间与 A 股交易日信息：今天日期、今天是否交易日、最近（含今日）交易日。

@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AI Invest Assistant — 每日复盘（增强）</title>
+<style>
+:root {
+  --bg:#0c0e12; --bg-elevated:#111318; --bg-surface:#181a21; --bg-hover:#1c1f26;
+  --border:#23262d; --border-hover:#2e323c; --border-focus:#5e6ad2;
+  --text-primary:#f0f1f5; --text-secondary:#8a8f98; --text-tertiary:#5c616e;
+  --accent:#5e6ad2; --accent-hover:#6872e3; --accent-soft:rgba(94,106,210,.12);
+  --green:#2ea043; --green-soft:rgba(46,160,67,.12); --red:#f85149; --red-soft:rgba(248,81,73,.12);
+  --amber:#d29922; --amber-soft:rgba(210,153,34,.12); --blue:#58a6ff; --blue-soft:rgba(88,166,255,.12);
+  --font:'Inter',-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'PingFang SC','Microsoft YaHei',sans-serif;
+  --font-mono:'SF Mono','Fira Code','Consolas',monospace;
+  --radius-sm:6px; --radius-md:8px; --radius-lg:12px;
+  --sidebar-w:220px; --header-h:56px; --transition:200ms ease;
+}
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{font-family:var(--font);font-size:14px;color:var(--text-primary);background:var(--bg);line-height:1.5;-webkit-font-smoothing:antialiased}
+::-webkit-scrollbar{width:6px;height:6px}::-webkit-scrollbar-thumb{background:var(--border-hover);border-radius:3px}
+::selection{background:var(--accent-soft)}
+a{color:var(--accent);text-decoration:none}
+.app-layout{display:flex;height:100vh}
+.app-sidebar{width:var(--sidebar-w);background:var(--bg-elevated);border-right:1px solid var(--border);display:flex;flex-direction:column;flex-shrink:0;overflow-y:auto}
+.app-main{flex:1;display:flex;flex-direction:column;overflow:hidden}
+.app-header{height:var(--header-h);background:var(--bg-elevated);border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;padding:0 20px;flex-shrink:0}
+.app-content{flex:1;overflow-y:auto;padding:24px}
+.sidebar-brand{padding:16px;display:flex;align-items:center;gap:10px;border-bottom:1px solid var(--border)}
+.sidebar-logo{width:34px;height:34px;background:var(--accent);border-radius:var(--radius-md);display:flex;align-items:center;justify-content:center;font-weight:700;font-size:15px;color:#fff}
+.sidebar-brand-text{font-size:16px;font-weight:700}
+.sidebar-version{font-size:10px;color:var(--text-tertiary);margin-left:auto}
+.sidebar-nav{padding:8px;flex:1}
+.sidebar-section-title{font-size:10px;color:var(--text-tertiary);text-transform:uppercase;letter-spacing:.08em;padding:12px 10px 6px;font-weight:600}
+.sidebar-item{display:flex;align-items:center;gap:10px;padding:7px 10px;border-radius:var(--radius-sm);font-size:13px;color:var(--text-secondary)}
+.sidebar-item:hover{background:var(--bg-hover);color:var(--text-primary)}
+.sidebar-item.active{background:var(--accent-soft);color:var(--accent)}
+.sidebar-item-icon{opacity:.5;width:16px;font-size:12px;text-align:center}
+.sidebar-item.active .sidebar-item-icon{opacity:1}
+.sidebar-footer{padding:12px 16px;border-top:1px solid var(--border);display:flex;align-items:center;gap:10px}
+.sidebar-avatar{width:30px;height:30px;border-radius:50%;background:var(--accent);display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:600;color:#fff}
+.header-search{width:260px;padding:7px 12px;background:var(--bg-surface);border:1px solid var(--border);border-radius:var(--radius-sm);font-size:13px;color:var(--text-primary);outline:none}
+.header-search:focus{border-color:var(--border-focus)}
+.header-actions{display:flex;align-items:center;gap:8px}
+.header-btn{width:34px;height:34px;border-radius:var(--radius-sm);background:transparent;border:none;color:var(--text-secondary);cursor:pointer;font-size:15px}
+.card{background:var(--bg-elevated);border:1px solid var(--border);border-radius:var(--radius-lg)}
+.card-header{padding:14px 20px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between}
+.card-title{font-size:14px;font-weight:600}
+.card-body{padding:20px}
+.btn{display:inline-flex;align-items:center;gap:6px;padding:7px 14px;border-radius:var(--radius-sm);font-size:13px;font-weight:500;border:1px solid transparent;cursor:pointer}
+.btn-primary{background:var(--accent);color:#fff}
+.btn-secondary{background:var(--bg-surface);color:var(--text-secondary);border-color:var(--border)}
+.tag{display:inline-flex;align-items:center;padding:2px 8px;border-radius:4px;font-size:11px;font-weight:500}
+.tag-green{background:var(--green-soft);color:var(--green)}
+.tag-red{background:var(--red-soft);color:var(--red)}
+.tag-amber{background:var(--amber-soft);color:var(--amber)}
+.tag-blue{background:var(--blue-soft);color:var(--blue)}
+.tag-purple{background:var(--accent-soft);color:var(--accent)}
+.page-title{font-size:20px;font-weight:600;letter-spacing:-.01em;display:flex;align-items:baseline;gap:12px;margin-bottom:16px}
+.text-muted{color:var(--text-secondary)}.text-tertiary{color:var(--text-tertiary)}
+.mb-6{margin-bottom:24px}.mb-4{margin-bottom:14px}
+.text-mono{font-family:var(--font-mono)}
+table{width:100%;border-collapse:collapse;font-size:13px}
+thead{border-bottom:1px solid var(--border)}
+th{text-align:left;padding:10px 14px;font-weight:500;color:var(--text-tertiary);font-size:11px;text-transform:uppercase;letter-spacing:.04em;white-space:nowrap}
+td{padding:10px 14px;color:var(--text-secondary);border-bottom:1px solid var(--border)}
+tr:last-child td{border-bottom:none}
+tr:hover td{background:var(--bg-hover)}
+
+/* ===== 页面专属 ===== */
+.page-tabs{display:flex;gap:4px;border-bottom:1px solid var(--border);margin-bottom:18px}
+.page-tab{padding:10px 18px;font-size:13px;font-weight:500;color:var(--text-secondary);border-bottom:2px solid transparent;cursor:pointer}
+.page-tab:hover{color:var(--text-primary)}
+.page-tab.active{color:var(--accent);border-bottom-color:var(--accent)}
+.date-nav{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--text-secondary)}
+.date-nav b{color:var(--text-primary);font-family:var(--font-mono)}
+
+/* 市场阶段评估（紧凑单卡，置于六分区上方） */
+.stage-card{display:flex;align-items:center;gap:0;border:1px solid var(--border);border-left:3px solid var(--accent);border-radius:var(--radius-md);background:var(--bg-elevated);padding:14px 18px;margin-bottom:14px;flex-wrap:wrap}
+.stage-main{display:flex;align-items:center;gap:10px;min-width:280px}
+.stage-dot{width:10px;height:10px;border-radius:50%;background:var(--green);box-shadow:0 0 8px rgba(46,160,67,.5);flex-shrink:0}
+.stage-name{font-size:15px;font-weight:600}
+.stage-sub{font-size:11.5px;color:var(--text-tertiary);margin-top:2px}
+.stage-divider{width:1px;height:36px;background:var(--border);margin:0 18px}
+.stage-gauges{display:flex;gap:22px;flex:1;min-width:300px}
+.gauge{min-width:150px}
+.gauge .k{font-size:11px;color:var(--text-tertiary);display:flex;justify-content:space-between}
+.gauge .k b{color:var(--text-secondary);font-family:var(--font-mono);font-weight:500}
+.gauge-bar{height:6px;border-radius:3px;background:var(--bg-surface);position:relative;margin-top:5px;overflow:visible}
+.gauge-bar i{position:absolute;left:0;top:0;bottom:0;border-radius:3px}
+.gauge-bar em{position:absolute;top:-3px;width:2px;height:12px;background:var(--red)}
+.stage-conds{font-size:11.5px;color:var(--text-tertiary);line-height:1.7;margin-top:6px}
+.stage-conds b{color:var(--text-secondary);font-weight:500}
+
+/* 昨日预测回看（一行摘要） */
+.flashbar{display:flex;align-items:center;gap:12px;background:var(--bg-elevated);border:1px solid var(--border);border-radius:var(--radius-md);padding:10px 16px;margin-bottom:18px;flex-wrap:wrap}
+.flashbar .t{font-size:11px;font-weight:600;color:var(--text-tertiary);text-transform:uppercase;letter-spacing:.05em}
+.pred-chip{display:inline-flex;align-items:center;gap:5px;padding:3px 10px;background:var(--bg-surface);border:1px solid var(--border);border-radius:12px;font-size:12px;color:var(--text-secondary)}
+.pred-chip .m{font-weight:700}
+.pred-chip.hit .m{color:var(--green)}
+.pred-chip.miss .m{color:var(--red)}
+.pred-chip.partial .m{color:var(--amber)}
+.flashbar .score{margin-left:auto;font-size:12px;color:var(--text-secondary)}
+.flashbar .score b{color:var(--text-primary)}
+
+/* 台账 */
+.hbar-row{display:grid;grid-template-columns:60px 1fr 42px;gap:10px;align-items:center;margin-bottom:9px;font-size:12px;color:var(--text-secondary)}
+.hbar{height:9px;border-radius:5px;background:var(--bg-surface);overflow:hidden}
+.hbar i{display:block;height:100%;border-radius:5px}
+.filters{display:flex;gap:8px;margin-bottom:14px;flex-wrap:wrap;align-items:center}
+.filter-chip{padding:5px 12px;border-radius:14px;border:1px solid var(--border);background:var(--bg-surface);font-size:12px;color:var(--text-secondary);cursor:pointer}
+.filter-chip.on{background:var(--accent-soft);border-color:var(--accent);color:var(--accent)}
+.attribution{font-size:11.5px;color:var(--text-tertiary);line-height:1.5;white-space:normal;min-width:220px}
+.footnote{font-size:11.5px;color:var(--text-tertiary);line-height:1.7;margin-top:14px;border-top:1px solid var(--border);padding-top:10px}
+</style>
+</head>
+<body>
+<div class="app-layout">
+
+  <aside class="app-sidebar">
+    <div class="sidebar-brand">
+      <div class="sidebar-logo">A</div>
+      <div class="sidebar-brand-text">AI Invest</div>
+      <div class="sidebar-version">v0.9</div>
+    </div>
+    <nav class="sidebar-nav">
+      <a class="sidebar-item" href="workbench.html"><span class="sidebar-item-icon">◈</span><span>工作台</span></a>
+      <a class="sidebar-item" href="#"><span class="sidebar-item-icon">★</span><span>我的自选</span></a>
+      <div class="sidebar-section-title">检测</div>
+      <a class="sidebar-item" href="macro-monitor.html"><span class="sidebar-item-icon">◈</span><span>宏观指数</span></a>
+      <a class="sidebar-item" href="capital-flow.html"><span class="sidebar-item-icon">◈</span><span>资金流向</span></a>
+      <a class="sidebar-item" href="auction-review.html"><span class="sidebar-item-icon">◈</span><span>集合竞价</span></a>
+      <a class="sidebar-item" href="sector-anomaly.html"><span class="sidebar-item-icon">◈</span><span>异动检测</span></a>
+      <a class="sidebar-item" href="news.html"><span class="sidebar-item-icon">◈</span><span>资讯中心</span></a>
+      <div class="sidebar-section-title">分析</div>
+      <a class="sidebar-item active" href="dashboard.html"><span class="sidebar-item-icon">◈</span><span>每日复盘</span></a>
+      <a class="sidebar-item" href="chain-analysis.html"><span class="sidebar-item-icon">◈</span><span>产业图谱</span></a>
+      <div class="sidebar-section-title">系统</div>
+      <a class="sidebar-item" href="settings.html"><span class="sidebar-item-icon">◈</span><span>个人设置</span></a>
+      <a class="sidebar-item" href="skill-square.html"><span class="sidebar-item-icon">◈</span><span>技能广场</span></a>
+      <a class="sidebar-item" href="admin.html"><span class="sidebar-item-icon">◈</span><span>后台管理</span></a>
+    </nav>
+    <div class="sidebar-footer">
+      <div class="sidebar-avatar">W</div>
+      <div style="font-size:12px;color:var(--text-secondary)"><span style="color:var(--text-primary);font-weight:500">deadwalk</span> · 普通用户</div>
+    </div>
+  </aside>
+
+  <div class="app-main">
+    <header class="app-header">
+      <div style="display:flex;gap:8px;align-items:center">
+        <input class="header-search" placeholder="搜索股票代码或名称…">
+        <button class="btn btn-primary" style="padding:7px 12px">搜索</button>
+      </div>
+      <div class="header-actions">
+        <button class="header-btn">🔔</button>
+        <button class="header-btn">?</button>
+        <span class="text-muted" style="font-size:13px">2026-12-02 盘后</span>
+      </div>
+    </header>
+
+    <main class="app-content">
+      <h1 class="page-title">每日复盘
+        <span class="date-nav" style="margin-left:auto">
+          <button class="btn btn-secondary" style="padding:4px 10px">‹ 前一日</button>
+          <b>2026-12-02</b>
+          <button class="btn btn-secondary" style="padding:4px 10px">后一日 ›</button>
+        </span>
+      </h1>
+
+      <div class="page-tabs">
+        <div class="page-tab active">复盘</div>
+        <div class="page-tab">预测台账 ★</div>
+        <div class="page-tab">涨停归因</div>
+      </div>
+
+      <!-- ═══ 新增板块 1：市场阶段评估（置于 AI 大盘综述上方，单卡紧凑） ═══ -->
+      <div class="stage-card">
+        <div class="stage-main">
+          <span class="stage-dot"></span>
+          <div>
+            <div class="stage-name">市场阶段：下降通道中的政策驱动反弹期</div>
+            <div class="stage-sub">第 4 个交易日（11-27 进入）· 周五盘后周度复盘重判 · <a href="#">历史阶段 ▾</a></div>
+          </div>
+        </div>
+        <div class="stage-divider"></div>
+        <div class="stage-gauges">
+          <div class="gauge">
+            <div class="k"><span>量能（阈值 1.5 万亿）</span><b>1.90 万亿 · 余量 +27%</b></div>
+            <div class="gauge-bar"><i style="width:76%;background:linear-gradient(90deg,var(--green),var(--amber))"></i><em style="left:60%"></em></div>
+          </div>
+          <div class="gauge">
+            <div class="k"><span>沪指 vs MA60</span><b>-2.9%</b></div>
+            <div class="gauge-bar"><i style="width:38%;background:var(--blue)"></i><em style="left:98%"></em></div>
+          </div>
+        </div>
+        <div class="stage-divider"></div>
+        <div style="min-width:240px">
+          <div class="stage-conds">
+            <b>阶段将变化，当：</b>量能连续 2 日 &lt; 1.5 万亿 → 退回下降通道（今日预警 1/2 日）· 沪指带量站上 MA60 → 升级趋势确认
+          </div>
+        </div>
+      </div>
+
+      <!-- ═══ 新增板块 2：昨日预测回看（一行摘要，可展开） ═══ -->
+      <div class="flashbar">
+        <span class="t">昨日预测回看</span>
+        <span class="pred-chip hit"><span class="m">✓</span>科创 50 站稳 M30</span>
+        <span class="pred-chip miss"><span class="m">✗</span>沪指收复 MA30</span>
+        <span class="pred-chip partial"><span class="m">◐</span>高标断板（未引发下探）</span>
+        <span class="score">命中 <b>1 / 3</b> · 近 30 日 <b>62%</b> · <a href="#" style="font-size:12px">逐条归因 ▾</a></span>
+      </div>
+
+      <!-- 现有六分区（示意：仅展示综述首块，其余不动） -->
+      <section class="card mb-6">
+        <div class="card-header">
+          <span class="card-title">AI 大盘综述</span>
+          <span class="text-tertiary" style="font-size:12px">六分区不变 · 18:35 生成 ✓ · 含集合竞价数据</span>
+        </div>
+        <div class="card-body" style="font-size:13px;color:var(--text-secondary);line-height:1.8">
+          <p><b style="color:var(--text-primary)">指数情况</b> — 沪指收 3653.22（-0.58%）缩量假阳线……两市成交 1.90 万亿环比 -18.24%；
+          <span style="color:var(--text-primary)">集合竞价 285 亿，较昨日同期 -12%，延续缩量</span>（新增竞价段）……</p>
+          <p style="margin-top:8px"><b style="color:var(--text-primary)">量能情况 / 消息面 / 技术面 / 资金面 / 情绪与连板 / 风险提示</b> — 分区结构不变，技术面分区末尾新增「阶段评估对照」一段（当日数据 vs 当前阶段的变化条件核对结论）。</p>
+        </div>
+      </section>
+
+      <!-- ═══ 预测台账 tab 内容（切换 tab 后呈现） ═══ -->
+      <section class="card">
+        <div class="card-header">
+          <span class="card-title">预测台账</span>
+          <span class="text-tertiary" style="font-size:12px">复盘「次日观察点」自动登记 → 次日按窗口自动验证</span>
+        </div>
+        <div class="card-body">
+          <div style="display:grid;grid-template-columns:280px 1fr;gap:24px;margin-bottom:14px">
+            <div>
+              <div class="hbar-row"><span>量能类</span><div class="hbar"><i style="width:68%;background:var(--green)"></i></div><b class="text-mono" style="font-size:11px">68%</b></div>
+              <div class="hbar-row"><span>情绪类</span><div class="hbar"><i style="width:55%;background:var(--blue)"></i></div><b class="text-mono" style="font-size:11px">55%</b></div>
+              <div class="hbar-row"><span>资金类</span><div class="hbar"><i style="width:61%;background:var(--accent)"></i></div><b class="text-mono" style="font-size:11px">61%</b></div>
+              <div class="hbar-row"><span>拐点类</span><div class="hbar"><i style="width:41%;background:var(--amber)"></i></div><b class="text-mono" style="font-size:11px">41%</b></div>
+              <div class="text-tertiary" style="font-size:11px;margin-top:4px">近 30 日命中率 · 按类型</div>
+            </div>
+            <div>
+              <div class="filters" style="margin-bottom:8px">
+                <span class="filter-chip on">全部</span>
+                <span class="filter-chip">✓ 命中</span>
+                <span class="filter-chip">✗ 未命中</span>
+                <span class="filter-chip">⏳ 验证中</span>
+                <span style="flex:1"></span>
+                <span class="filter-chip">类型 ▾</span>
+              </div>
+            </div>
+          </div>
+          <table>
+            <thead><tr><th>登记日</th><th>预测</th><th>窗口</th><th>状态</th><th>结果与归因</th></tr></thead>
+            <tbody>
+              <tr><td class="text-mono">11-27</td><td style="white-space:normal;min-width:200px;color:var(--text-primary)">量能能否维持</td><td class="text-mono">1d</td><td><span class="tag tag-red">✗ 未命中</span></td><td class="attribution">12-01 缩量 -18.2% 提前衰竭，窗口结算 miss</td></tr>
+              <tr><td class="text-mono">11-27</td><td style="white-space:normal;color:var(--text-primary)">沪指收复 MA30</td><td class="text-mono">3d</td><td><span class="tag tag-red">✗ 未命中</span></td><td class="attribution">11-30 收复、12-01 回落未站稳，miss</td></tr>
+              <tr><td class="text-mono">11-27</td><td style="white-space:normal;color:var(--text-primary)">科创 50 带量站稳 M30</td><td class="text-mono">3d</td><td><span class="tag tag-blue">⏳ 验证中</span></td><td class="attribution">已验证 2/3 日，待 12-02 收盘结算</td></tr>
+              <tr><td class="text-mono">11-30</td><td style="white-space:normal;color:var(--text-primary)">散户亢奋 → 逆向风险积聚</td><td class="text-mono">2d</td><td><span class="tag tag-green">✓ 命中</span></td><td class="attribution">12-01 普跌 3903 家，风险如期释放</td></tr>
+              <tr><td class="text-mono">12-01</td><td style="white-space:normal;color:var(--text-primary)">量能连续 2 日 &lt;1.5 万亿则退回下降通道</td><td class="text-mono">2d</td><td><span class="tag tag-blue">⏳ 验证中</span></td><td class="attribution">第 1/2 日（今日 1.90 万亿 &gt; 阈值），待明日结算</td></tr>
+            </tbody>
+          </table>
+          <div class="footnote">
+            预测由每日复盘的「次日观察点」自动登记，次日或窗口关闭时自动结算；「结果与归因」由复盘 Agent 生成。
+            命中率按类型分解用于发现复盘的系统性偏差（如拐点类持续偏低），驱动提示词修订。不构成投资建议。
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+</div>
+</body>
+</html>
