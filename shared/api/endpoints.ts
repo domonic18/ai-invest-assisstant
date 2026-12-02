@@ -390,5 +390,8 @@ export const ENDPOINTS = {
     backtestExperiment: (id: number | string) =>
       `${API_BASE}/admin/backtest/experiments/${id}`,
     backtestBenchmarks: `${API_BASE}/admin/backtest/benchmarks`,
+    backtestAnalyze: (id: number | string) =>
+      `${API_BASE}/admin/backtest/experiments/${id}/analyze`,
+    backtestKline: `${API_BASE}/admin/backtest/kline`,
   },
 } as const

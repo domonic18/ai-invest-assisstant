@@ -25,9 +25,38 @@ export interface BacktestExperiment {
   scoreSummary: BacktestScoreSummary | null
   conclusion: string | null
   errorMsg: string | null
+  findings?: BacktestFinding[] | null
   createdAt: string
   startedAt: string | null
   finishedAt: string | null
+}
+
+export interface BacktestPlanItem {
+  id: number
+  agentKey: string
+  planDate: string
+  planType: string
+  stockCode: string
+  buyZoneLow: number | null
+  buyZoneHigh: number | null
+  targetPrice: number | null
+  stopLoss: number | null
+  positionPct: number | null
+  execDay?: string | null
+  actual?: string | null
+  actualOhlc?: number[] | null
+  entryTouched?: boolean
+  approxEntry?: number | null
+  pnlPct?: number | string | null
+  suspicious?: string
+}
+
+export interface BacktestFinding {
+  phenomenon: string
+  evidence: string
+  rootCauseHypothesis: string
+  methodologyCandidate: string
+  severity: string
 }
 
 export interface BacktestScoreSummary {
@@ -50,6 +79,7 @@ export interface BacktestScoreSummary {
   }
   consistency?: { downtrendDaysWithBuys?: string; downtrendBuyPlans?: number }
   anchors?: Array<{ id?: string; desc?: string; passed: boolean | null }>
+  planItems?: BacktestPlanItem[]
 }
 
 export interface BacktestDayLog {
@@ -103,7 +133,32 @@ export async function createBacktestExperiment(body: {
   windowStart?: string | null
   windowEnd?: string | null
   hypothesis?: string | null
+  repeat?: number
 }): Promise<{ experimentId: number; status: string; celeryTaskId: string | null }> {
   const { data } = await apiClient.post(ENDPOINTS.admin.backtestExperiments, body)
+  return data
+}
+
+export async function analyzeBacktestExperiment(id: number): Promise<{ status: string }> {
+  const { data } = await apiClient.post(ENDPOINTS.admin.backtestAnalyze(id))
+  return data
+}
+
+export interface BacktestKlineBar {
+  tradeDate: string
+  open: number | null
+  high: number | null
+  low: number | null
+  close: number | null
+}
+
+export async function fetchBacktestKline(params: {
+  stockCode: string
+  centerDate: string
+  span?: number
+}): Promise<BacktestKlineBar[]> {
+  const { data } = await apiClient.get<BacktestKlineBar[]>(ENDPOINTS.admin.backtestKline, {
+    params: { stock_code: params.stockCode, center_date: params.centerDate, span: params.span ?? 15 },
+  })
   return data
 }
