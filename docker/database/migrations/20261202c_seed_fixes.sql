@@ -16,6 +16,7 @@ ON CONFLICT (agent_key) DO NOTHING;
 
 -- ============================================================
 -- 2. internal 渠道 × Phase 2 任务数据类型关联
+--    （uq_collector_channel_data_type_channel_data_type 唯一约束去重）
 -- ============================================================
 INSERT INTO collector_channel_data_type (channel_id, data_type, priority)
 SELECT c.id, t.data_type, 1
@@ -24,11 +25,7 @@ CROSS JOIN (
     VALUES ('memory-consolidation'), ('agent-plan-preopen')
 ) AS t(data_type)
 WHERE c.source = 'internal'
-  AND NOT EXISTS (
-    SELECT 1
-    FROM collector_channel_data_type a
-    WHERE a.channel_id = c.id AND a.data_type = t.data_type
-  );
+ON CONFLICT (channel_id, data_type) DO NOTHING;
 
 -- ============================================================
 -- 3. supported_data_types JSONB 镜像同步（管理端展示用）
