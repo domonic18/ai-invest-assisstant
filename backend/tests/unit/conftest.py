@@ -16,5 +16,5 @@ def _recorder_offline(monkeypatch):
         raise RuntimeError("unit tests must not touch a real database")
 
     monkeypatch.setattr(
-        "app.services.trading.agent_run_recorder.AsyncSessionLocal", _boom
+        "app.services.trading.agent_run_recorder.get_session_factory", _boom
     )
