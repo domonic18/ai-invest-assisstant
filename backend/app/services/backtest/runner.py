@@ -107,12 +107,14 @@ async def prepare_schema(schema: str) -> None:
                 )
             )
         # 纪律卡是静态行为约束（非未来信息），预填使计划提示词贴近真实系统；
-        # 回插行保留原 id，克隆序列必须对齐 max(id)，否则 sediment 落库撞主键
+        # 回插行保留原 id，克隆序列必须对齐 max(id)，否则 sediment 落库撞主键。
+        # ON CONFLICT：残留 schema 重跑（进程被杀后直接重派）时幂等
         await s.execute(
             text(
                 f"INSERT INTO {schema}.agent_memory "
                 f"SELECT * FROM public.agent_memory "
-                f"WHERE domain = 'trading_discipline'"
+                f"WHERE domain = 'trading_discipline' "
+                f"ON CONFLICT (id) DO NOTHING"
             )
         )
         await s.execute(
@@ -294,6 +296,7 @@ async def run_experiment(experiment_id: int) -> dict:
             raise ValueError(f"experiment {experiment_id} not found")
         exp.status = "running"
         exp.started_at = utc_now()
+        exp.error_msg = None  # 重派时清掉上次失败残留，避免与本次状态矛盾
         window = (exp.window_start, exp.window_end)
         benchmark = None
         if exp.benchmark_id is not None:
