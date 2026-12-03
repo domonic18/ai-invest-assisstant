@@ -258,3 +258,22 @@ class TestIsolationAudit:
             audit = await runner._audit_isolation(marks)
         assert audit["ok"] is True
         assert audit["leaked"] == {}
+
+
+@pytest.mark.unit
+class TestLockNamespace:
+    def test_namespace_scopes_and_restores(self) -> None:
+        from app.core.locking import _namespaced, lock_namespace
+
+        assert _namespaced("k") == "k"  # 生产路径不加前缀
+        with lock_namespace("backtest_exp_9"):
+            assert _namespaced("k") == "backtest_exp_9:k"
+        assert _namespaced("k") == "k"
+
+    def test_audit_tables_excludes_external_writers(self) -> None:
+        """水位审计排除外部进程正常写的表（intraday/前端），防盘中误报。"""
+        from app.services.backtest.runner import AUDIT_TABLES
+
+        assert "paper_trade_exec_observation" not in AUDIT_TABLES
+        assert "user_watchlist_group" not in AUDIT_TABLES
+        assert "agent_trade_plan" in AUDIT_TABLES
