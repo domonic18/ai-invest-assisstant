@@ -1,6 +1,14 @@
 """盘后记忆整理（sleep-time，方案 #11 §4.3 / §11 19:15 定时任务）。
 
 盘后低峰把白天的记忆与台账收拾干净，整理结果当日即可被 19:30 计划生成消费。
+两轮调度、一套逻辑（2026-12-03 时序修正）：
+
+- **19:15 整理轮**（memory_consolidation_1915）：归档 → 合并 → 清理 → 链路
+  检查（按检查时刻自动跳过未到点项——每日计划 19:30 才生成，19:35 前检查
+  必然误报，渠道可用日天天假 FAILED）；
+- **20:35 核对轮**（memory_consolidation_2035）：同一链路检查全项核对，
+  含每日计划产出。
+
 四步全部规则化（每日新增 LLM 调用 0 次）：
 
 1. **候选过期归档**：market_insight 候选超 N 天未转正 → archived + 原因
@@ -14,14 +22,14 @@
    无人发现的告警通道；分层周期复盘的周期边界判定检查随 Phase 2 运行监控补齐）。
 """
 
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Any
 
 import structlog
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.clock import utc_now
+from app.core.clock import CN_TZ, utc_now
 from app.models.agent_trading import AgentMemory
 
 logger = structlog.get_logger(__name__)
@@ -32,6 +40,9 @@ CANDIDATE_MAX_AGE_DAYS = 14
 #: 市场洞察候选的 Agent 归属（与 prediction_ledger.AGENT_KEY 一致）
 MARKET_REVIEW_AGENT_KEY = "market-review"
 MARKET_INSIGHT_DOMAIN = "market_insight"
+
+#: 每日计划的核对起始时刻（北京时间）：19:30 触发生成，此前检查必然误报
+_PLAN_CHAIN_GUARD_AFTER = time(19, 35)
 
 
 async def expire_stale_candidates(session: AsyncSession) -> int:
@@ -93,8 +104,17 @@ async def purge_snapshots(session: AsyncSession) -> int:
     return await purge_before(session)
 
 
-async def check_post_close_chain(session: AsyncSession, trade_date: date) -> list[dict[str, str]]:
-    """盘后链路应跑 vs 实跑核对，返回缺项清单（空列表 = 全部就绪）。"""
+async def check_post_close_chain(
+    session: AsyncSession,
+    trade_date: date,
+    *,
+    now: datetime | None = None,
+) -> list[dict[str, str]]:
+    """盘后链路应跑 vs 实跑核对，返回缺项清单（空列表 = 全部就绪）。
+
+    ``now``（UTC）为检查时刻，缺省取当前：北京时刻早于 19:35 时「每日计划」
+    视为未到点、不纳入核对（19:30 才触发生成，提前检查必然误报缺项）。
+    """
     from app.models.ai_analysis_result import AiAnalysisResult
     from app.models.paper_trade import TradingAgent
     from app.repositories.review import ai_analysis_repository
@@ -152,17 +172,18 @@ async def check_post_close_chain(session: AsyncSession, trade_date: date) -> lis
             }
         )
 
-    for agent in agents:
-        plan_row = await ai_analysis_repository.load_latest_success(
-            session, skill_id=plan_skill_id(agent.agent_key), trade_date=trade_date
-        )
-        if plan_row is None:
-            missing.append(
-                {
-                    "item": "每日计划",
-                    "detail": f"Agent {agent.agent_key} 当日计划无成功产出（19:30 链路）",
-                }
+    if (now or utc_now()).astimezone(CN_TZ).time() >= _PLAN_CHAIN_GUARD_AFTER:
+        for agent in agents:
+            plan_row = await ai_analysis_repository.load_latest_success(
+                session, skill_id=plan_skill_id(agent.agent_key), trade_date=trade_date
             )
+            if plan_row is None:
+                missing.append(
+                    {
+                        "item": "每日计划",
+                        "detail": f"Agent {agent.agent_key} 当日计划无成功产出（19:30 链路）",
+                    }
+                )
     return missing
 
 
