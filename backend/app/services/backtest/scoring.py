@@ -46,7 +46,11 @@ async def _score_predictions(bt: AsyncSession) -> dict[str, Any]:
             )
         )
     ).mappings()
-    items = [dict(r) for r in rows]
+    # date 字段 str 化：summary 落 JSONB 列，date 对象不可序列化（r4 实测踩坑）
+    items = [
+        {**dict(r), "trade_date": str(r["trade_date"]), "verify_date": str(r["verify_date"])}
+        for r in rows
+    ]
     settled = [i for i in items if i["status"] == "settled"]
     hits = sum(1 for i in settled if i["verdict"] == "hit")
     by_day: dict[str, Counter] = {}
@@ -93,11 +97,18 @@ async def _score_plans(
         )
     ).mappings()
 
+    def _num(v: Any) -> float | None:
+        # Numeric 列映射为 Decimal，JSONB 落库前统一 float（r4 实测踩坑）
+        return float(v) if v is not None else None
+
     items: list[dict[str, Any]] = []
     pnl_values: list[float] = []
     for p in plans:
-        item = dict(p)
+        item = {k: v for k, v in dict(p).items()}
         item["plan_date"] = str(item["plan_date"])
+        for col in ("buy_zone_low", "buy_zone_high", "target_price", "stop_loss", "position_pct"):
+            if item.get(col) is not None:
+                item[col] = _num(item[col])
         nxt = await _next_trading_day(public, p["plan_date"])
         item["exec_day"] = str(nxt) if nxt else None
         if nxt is None:
