@@ -9,8 +9,10 @@ regime 与交易纪律此前只以提示词文本存在于计划链路（P0 基�
      ≥10%，口径同抗跌池机械门限）；大杀日已确认而量能/环比数据双缺时
      fail-closed 取严按 banned。下跌家数本身缺失（market_breadth 无当日行）
      不触发 banned——复盘生成同样依赖行情数据，缺行日计划链路早于门控失败。
-   - restricted：regime phase 含「退潮/下降」（子串匹配，phase 为 LLM 自由
-     文本）且日度核对 stance ∈ {warn, suggest_transfer}（非维持即谨慎）。
+   - restricted：regime phase_label（中文自由表述）含「退潮/下降」（子串
+     匹配）且日度核对 stance ∈ {warn, suggest_transfer}（非维持即谨慎）。
+     注意匹配源是 phase_label 而非 phase——后者是英文大类枚举（如
+     downtrend_rebound），中文关键词永远不命中（2026-12-03 生产实测修复）。
    - normal：其余。
 2. 执法：banned 拒全部 buy 计划（sell 是防御动作不受影响）；restricted
    仓位上限 = 计划仓位 × 0.3、置信度 <0.6 的 buy 拒绝（selections 缺置信度
@@ -149,7 +151,7 @@ async def collect_policy_snapshot(
         down_count=breadth.down_count if breadth is not None else None,
         volume_ratio=volume_ratio,
         turnover_change_pct=turnover_change_pct,
-        regime_phase=regime.get("phase"),
+        regime_phase=regime.get("phase_label"),
         daily_stance=(regime.get("daily_check") or {}).get("stance"),
     )
 

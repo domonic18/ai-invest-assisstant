@@ -241,3 +241,67 @@ class TestApplyPlanGateOrchestration:
         summary, _session, mock_sediment = await self._run("restricted")
         assert summary["scaled"] == {"300001": 3.0}
         mock_sediment.assert_awaited_once()
+
+
+class TestCollectPolicySnapshot:
+    """采集层：restricted 匹配源必须是 phase_label（中文），phase 英文枚举不参与。"""
+
+    def _market_regime(self, **kw: Any) -> dict[str, Any]:
+        base: dict[str, Any] = {
+            "phase": "downtrend_rebound",
+            "phase_label": "政策驱动型下降通道反弹期（右侧确认前）",
+            "daily_check": {"stance": "warn", "rationale": "缩量反弹"},
+        }
+        base.update(kw)
+        return {"market_regime": base}
+
+    async def _collect(self, plan_input: dict[str, Any]) -> MarketPolicySnapshot:
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+
+        from app.services.trading import agent_plan_gate
+
+        breadth = SimpleNamespace(down_count=1866)
+        amounts = [
+            SimpleNamespace(trade_date=date(2026, 12, 3), amount=16306.0),
+            SimpleNamespace(trade_date=date(2026, 12, 2), amount=18203.0),
+            SimpleNamespace(trade_date=date(2026, 12, 1), amount=18000.0),
+            SimpleNamespace(trade_date=date(2026, 11, 30), amount=18000.0),
+            SimpleNamespace(trade_date=date(2026, 11, 27), amount=18000.0),
+            SimpleNamespace(trade_date=date(2026, 11, 26), amount=18000.0),
+        ]
+        session = AsyncMock()
+        with (
+            patch.object(
+                agent_plan_gate.market_stats_repository,
+                "get_breadth_by_date",
+                AsyncMock(return_value=breadth),
+            ),
+            patch.object(
+                agent_plan_gate.market_stats_repository,
+                "list_recent_amounts",
+                AsyncMock(return_value=amounts),
+            ),
+        ):
+            return await agent_plan_gate.collect_policy_snapshot(
+                session, date(2026, 12, 3), plan_input
+            )
+
+    @pytest.mark.asyncio
+    async def test_phase_label_chinese_hits_restricted(self) -> None:
+        # 2026-12-03 生产场景：phase 英文枚举不含中文，phase_label 才是中文表述
+        snap = await self._collect(self._market_regime())
+        assert snap.tier == "restricted"
+        assert snap.regime_phase == "政策驱动型下降通道反弹期（右侧确认前）"
+        assert snap.daily_stance == "warn"
+
+    @pytest.mark.asyncio
+    async def test_maintain_stance_stays_normal(self) -> None:
+        regime = self._market_regime(daily_check={"stance": "maintain", "rationale": "r"})
+        snap = await self._collect(regime)
+        assert snap.tier == "normal"
+
+    @pytest.mark.asyncio
+    async def test_missing_regime_block_stays_normal(self) -> None:
+        snap = await self._collect({})
+        assert snap.tier == "normal"
