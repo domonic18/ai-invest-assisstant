@@ -221,7 +221,7 @@ class TestCloneTableDerivation:
         """清单从 ORM 模型派生：模型改名/漏配在导入期暴露，而非运行期写错库。"""
         from app.services.backtest.runner import CLONE_MODELS, CLONE_TABLES
 
-        assert len(CLONE_MODELS) == 13
+        assert len(CLONE_MODELS) == 14
         assert CLONE_TABLES == [m.__tablename__ for m in CLONE_MODELS]
         # 关键进化表必须在列（新增进化表模型须同步加入 CLONE_MODELS）
         for required in (
@@ -231,6 +231,7 @@ class TestCloneTableDerivation:
             "agent_trade_plan",
             "ai_analysis_result",
             "agent_run",
+            "paper_trade_execution",  # 持仓聚合输入；不克隆会回落 public 读实时持仓
         ):
             assert required in CLONE_TABLES
 
@@ -275,5 +276,101 @@ class TestLockNamespace:
         from app.services.backtest.runner import AUDIT_TABLES
 
         assert "paper_trade_exec_observation" not in AUDIT_TABLES
+        assert "paper_trade_execution" not in AUDIT_TABLES
         assert "user_watchlist_group" not in AUDIT_TABLES
         assert "agent_trade_plan" in AUDIT_TABLES
+
+
+@pytest.mark.unit
+class TestAsOfClock:
+    def test_default_none_and_scopes_and_restores(self) -> None:
+        from datetime import date as date_cls
+
+        from app.core.clock import as_of_date, get_as_of_date
+
+        assert get_as_of_date() is None  # 生产路径恒 None
+        with as_of_date(date_cls(2026, 10, 12)):
+            assert get_as_of_date() == date_cls(2026, 10, 12)
+        assert get_as_of_date() is None
+
+    @pytest.mark.asyncio
+    async def test_isolates_parallel_tasks(self) -> None:
+        """contextvars 按 asyncio 任务隔离：并行回放日互不串扰。"""
+        import asyncio
+        from datetime import date as date_cls
+
+        from app.core.clock import as_of_date, get_as_of_date
+
+        seen: dict[str, object] = {}
+
+        async def worker(key: str, day: date_cls, delay: float) -> None:
+            with as_of_date(day):
+                await asyncio.sleep(delay)
+                seen[key] = get_as_of_date()
+
+        await asyncio.gather(
+            worker("a", date_cls(2026, 10, 12), 0.02),
+            worker("b", date_cls(2026, 10, 13), 0.01),
+        )
+        assert seen["a"] == date_cls(2026, 10, 12)
+        assert seen["b"] == date_cls(2026, 10, 13)
+
+    @pytest.mark.asyncio
+    async def test_sina_fallback_truncates_and_skips_write(self) -> None:
+        """回放中锚点兜底现拉：截断到截至日、不回写 public。"""
+        from datetime import date as date_cls
+
+        import pandas as pd
+
+        from app.core.clock import as_of_date
+        from app.services.trading import agent_plan_input
+
+        mock_df = pd.DataFrame(
+            [
+                {"date": date_cls(2026, 10, 10), "open": 10.0, "high": 10.5, "low": 9.9,
+                 "close": 10.2, "volume": 1000, "turnover": None},
+                {"date": date_cls(2026, 12, 1), "open": 20.0, "high": 20.5, "low": 19.9,
+                 "close": 20.2, "volume": 2000, "turnover": None},
+            ]
+        )
+
+        class _FakeSession:
+            async def execute(self, *_a: object, **_k: object) -> None: ...
+
+        with (
+            patch("akshare.stock_zh_a_daily", return_value=mock_df),
+            patch.object(agent_plan_input, "upsert_daily_bars", new=AsyncMock()) as mock_upsert,
+            as_of_date(date_cls(2026, 10, 12)),
+        ):
+            rows = await agent_plan_input._fetch_and_store_sina_daily(
+                _FakeSession(), "000037"
+            )
+
+        assert [r["trade_date"] for r in rows] == [date_cls(2026, 10, 10)]
+        mock_upsert.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_resolve_latest_trade_date_caps_to_as_of(self) -> None:
+        """回放中最近交易日解析截断到截至日，不读「未来」K 线。"""
+        from datetime import date as date_cls
+
+        from app.core.clock import as_of_date
+        from app.services.market import trade_calendar_service
+
+        session = AsyncMock()
+        with (
+            patch.object(
+                trade_calendar_service,
+                "fetch_max_daily_date_on_or_before",
+                AsyncMock(return_value=date_cls(2026, 10, 12)),
+            ) as mock_cap,
+            patch.object(
+                trade_calendar_service, "fetch_max_daily_date", AsyncMock()
+            ) as mock_uncapped,
+            as_of_date(date_cls(2026, 10, 14)),
+        ):
+            got = await trade_calendar_service.resolve_latest_trade_date(session)
+
+        assert got == date_cls(2026, 10, 12)
+        mock_cap.assert_awaited_once_with(session, "sh000001", date_cls(2026, 10, 14))
+        mock_uncapped.assert_not_awaited()

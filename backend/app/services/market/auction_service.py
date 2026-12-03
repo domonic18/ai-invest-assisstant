@@ -4,7 +4,7 @@ from datetime import date
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.clock import today_cn
+from app.core.clock import get_as_of_date, today_cn
 from app.core.constants import INDEX_CODES
 from app.models.quote_auction_stock import AuctionData
 from app.repositories.market import (
@@ -43,15 +43,18 @@ async def get_index_auction_trend(
     """指数集合竞价成交额趋势（单位换算为亿元）。
 
     指定 start_date/end_date 时按日期区间查询，否则取最近 N 个交易日。
+    回放子树（as-of 已设置）取「截至日内」的最近 N 个交易日。
     """
     if start_date is not None or end_date is not None:
         rows = await index_auction_repository.list_range(
             session,
             start_date or date.min,
-            end_date or today_cn(),
+            min(end_date or today_cn(), get_as_of_date() or end_date or today_cn()),
         )
     else:
-        rows = await index_auction_repository.list_recent(session, days)
+        rows = await index_auction_repository.list_recent(
+            session, days, on_or_before=get_as_of_date()
+        )
     dates = sorted({row.trade_date for row in rows})
     amounts = {
         (row.trade_date, row.index_code): round(float(row.auction_amount) / 1e8, 2)
