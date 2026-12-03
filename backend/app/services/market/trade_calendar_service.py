@@ -11,7 +11,7 @@ from typing import Any
 import structlog
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.clock import today_cn
+from app.core.clock import get_as_of_date, today_cn
 from app.core.exceptions import BadRequestError
 from app.repositories.market import market_stats_repository, trade_calendar_repository
 from app.repositories.market.kline_repository import (
@@ -43,7 +43,14 @@ async def resolve_latest_trade_date(session: AsyncSession) -> date:
     盘中日 K 未出时，若当日已有涨跌统计（采集器盘中写入）则取当日；
     否则回退到最近一根指数日 K 的日期。避免被涨停池等
     可能被非交易日污染表的 max(trade_date) 带偏。
+
+    回放子树（as-of 已设置）：K 线表已回填至真实当下，max 会读到「未来」，
+    截断到不晚于截至日的最近一根。
     """
+    if (as_of := get_as_of_date()) is not None:
+        return (
+            await fetch_max_daily_date_on_or_before(session, _INDEX_BENCHMARK, as_of)
+        ) or as_of
     today = today_cn()
     kline_max = await fetch_max_daily_date(session, _INDEX_BENCHMARK)
     if kline_max is None:

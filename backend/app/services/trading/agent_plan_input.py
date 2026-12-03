@@ -18,6 +18,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import OperationalError, ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.clock import get_as_of_date
 from app.models.agent_trading import AgentStockSelection
 from app.models.market_anomaly import StockAnomaly
 from app.models.paper_trade import PaperTradeExecution, TradingAgent
@@ -180,6 +181,8 @@ async def _fetch_and_store_sina_daily(session: AsyncSession, code: str) -> list[
     """现拉新浪日 K 末 N 根并 upsert 落库（锚点兜底补数，顺手补采集缺口）。
 
     调用方捕获一切异常按缺失处理；单标的超时/源失败不阻塞计划生成。
+    回放子树（as-of 已设置）：现拉的是「真实当下」的全历史，须先截断到截至日
+    再取末 N 根（先 tail 会整段落在未来）；且不回写 public（回放不做采集副作用）。
     """
     import akshare as ak  # type: ignore[import-untyped]
 
@@ -190,12 +193,16 @@ async def _fetch_and_store_sina_daily(session: AsyncSession, code: str) -> list[
     )
     if df is None or df.empty:
         return []
+    as_of = get_as_of_date()
     rows: list[dict[str, Any]] = []
-    for _, row in df.tail(_ANCHOR_BAR_LIMIT).iterrows():
+    tail_n = _ANCHOR_BAR_LIMIT * 3 if as_of is not None else _ANCHOR_BAR_LIMIT
+    for _, row in df.tail(tail_n).iterrows():
         trade_date = row.get("date")
         if isinstance(trade_date, datetime):
             trade_date = trade_date.date()
         if not isinstance(trade_date, date):
+            continue
+        if as_of is not None and trade_date > as_of:
             continue
         rows.append(
             {
@@ -214,6 +221,8 @@ async def _fetch_and_store_sina_daily(session: AsyncSession, code: str) -> list[
                 else None,
             }
         )
+    if as_of is not None:
+        return rows[-_ANCHOR_BAR_LIMIT:]
     await upsert_daily_bars(session, rows)
     return rows
 

@@ -16,7 +16,7 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-from app.core.clock import utc_now
+from app.core.clock import as_of_date, utc_now
 from app.core.config import get_settings
 from app.core.database import AsyncSessionLocal, Base, session_factory_override
 from app.core.locking import lock_namespace
@@ -35,18 +35,21 @@ from app.models.agent_trading import (
 )
 from app.models.ai_analysis_result import AiAnalysisResult
 from app.models.backtest import BacktestBenchmark, BacktestDayLog, BacktestExperiment
-from app.models.paper_trade import PaperTradeExecObservation
+from app.models.paper_trade import PaperTradeExecObservation, PaperTradeExecution
 from app.models.watchlist import UserWatchlistGroup
 
 logger = logging.getLogger(__name__)
 
-# schema 内克隆的表：进化 9 张 + 运行审计 2 张 + 计划持久化触达的自选分组。
+# schema 内克隆的表：进化 9 张 + 运行审计 2 张 + 计划持久化触达的自选分组 +
+# 持仓聚合表（计划输入 _local_positions 读它；不克隆会回落 public 读到生产实时
+# 持仓——回放应当从空仓起点开始，盘中执行环不在回放范围，schema 内恒空）。
 # 从 ORM 模型类派生（非裸表名）：模型改名/漏配在导入期即暴露，而非运行期写错库。
 # LIKE 重建不含 FK（PG 特性），回放数据不需要跨表完整性约束。
 CLONE_MODELS: tuple[type[Base], ...] = (  # ORM 模型类，取 __tablename__
     AgentTradePlan,
     AgentTradePlanAmendment,
     PaperTradeExecObservation,
+    PaperTradeExecution,
     AgentThesis,
     AgentPredictionLedger,
     AgentMarketRegime,
@@ -61,10 +64,13 @@ CLONE_MODELS: tuple[type[Base], ...] = (  # ORM 模型类，取 __tablename__
 CLONE_TABLES = [m.__tablename__ for m in CLONE_MODELS]
 
 # 水位审计表：晚间链路回放子树确实会写、且实验时段（白天/深夜）生产静默的表。
-# paper_trade_exec_observation（盘中 intraday 服务写）与 user_watchlist_group
-# （前端写）被外部进程正常写入，纳入必误报（nov-rebound 三实验实测），排除。
+# paper_trade_exec_observation / paper_trade_execution（盘中 intraday 服务写）
+# 与 user_watchlist_group（前端写）被外部进程正常写入，纳入必误报（nov-rebound
+# 三实验实测），排除。
 AUDIT_TABLES = tuple(
-    t for t in CLONE_TABLES if t not in ("paper_trade_exec_observation", "user_watchlist_group")
+    t
+    for t in CLONE_TABLES
+    if t not in ("paper_trade_exec_observation", "paper_trade_execution", "user_watchlist_group")
 )
 
 AGENTS = ("short-line", "long-line")
@@ -196,29 +202,34 @@ async def _log_day(experiment_id: int, trade_date: date, step: str, metrics: dic
 async def run_day(
     factory: async_sessionmaker[AsyncSession], t: date, force_weekly: bool = False
 ) -> dict:
-    """回放 T 日晚间链路（顺序同生产：18:35 复盘 → 20:10 周度 → 19:30 计划）。"""
+    """回放 T 日晚间链路（顺序同生产：18:35 复盘 → 20:10 周度 → 19:30 计划）。
+
+    整日包在 ``as_of_date(t)`` 内：所有「读最新数据」的路径（最近交易日解析、
+    锚点兜底现拉、竞价近 N 日）截断到 T，杜绝回放读到回放日之后的真实行情。
+    """
     from app.services.review.market_review_generator import generate_market_review
     from app.services.review.market_weekly_review_generator import generate_weekly_review
     from app.services.trading import agent_plan_service, agent_registry
     from app.services.trading.agent_review_periods import is_period_end
 
     steps: dict[str, dict] = {}
-    async with factory() as s:
-        review = await generate_market_review(s, trade_date=t, regenerate=True)
-        steps["review"] = {"cached": review.cached}
-        if force_weekly or await is_period_end(s, "week", t):
-            weekly = await generate_weekly_review(s, trade_date=t, force=force_weekly)
-            steps["weekly_force" if force_weekly else "weekly_auto"] = weekly
+    with as_of_date(t):
+        async with factory() as s:
+            review = await generate_market_review(s, trade_date=t, regenerate=True)
+            steps["review"] = {"cached": review.cached}
+            if force_weekly or await is_period_end(s, "week", t):
+                weekly = await generate_weekly_review(s, trade_date=t, force=force_weekly)
+                steps["weekly_force" if force_weekly else "weekly_auto"] = weekly
 
-        for key in AGENTS:
-            agent = await agent_registry.get_agent(s, key)
-            if agent is None or agent.status != "active":
-                steps[f"plan_{key}"] = {"skipped": True}
-                continue
-            r = await agent_plan_service.generate_daily_plan(
-                s, agent, trade_date=t, regenerate=True, trigger="manual"
-            )
-            steps[f"plan_{key}"] = _plan_summary(r)
+            for key in AGENTS:
+                agent = await agent_registry.get_agent(s, key)
+                if agent is None or agent.status != "active":
+                    steps[f"plan_{key}"] = {"skipped": True}
+                    continue
+                r = await agent_plan_service.generate_daily_plan(
+                    s, agent, trade_date=t, regenerate=True, trigger="manual"
+                )
+                steps[f"plan_{key}"] = _plan_summary(r)
     return steps
 
 
