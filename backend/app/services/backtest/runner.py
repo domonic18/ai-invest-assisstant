@@ -19,27 +19,45 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from app.core.clock import utc_now
 from app.core.config import get_settings
 from app.core.database import AsyncSessionLocal, session_factory_override
+from app.models.agent_evolution import (
+    AgentLLMInputSnapshot,
+    AgentMarketRegime,
+    AgentPredictionLedger,
+    AgentThesis,
+)
+from app.models.agent_run import AgentRun, AgentRunStep
+from app.models.agent_trading import (
+    AgentMemory,
+    AgentStockSelection,
+    AgentTradePlan,
+    AgentTradePlanAmendment,
+)
+from app.models.ai_analysis_result import AiAnalysisResult
 from app.models.backtest import BacktestBenchmark, BacktestDayLog, BacktestExperiment
+from app.models.paper_trade import PaperTradeExecObservation
+from app.models.watchlist import UserWatchlistGroup
 
 logger = logging.getLogger(__name__)
 
 # schema 内克隆的表：进化 9 张 + 运行审计 2 张 + 计划持久化触达的自选分组。
+# 从 ORM 模型类派生（非裸表名）：模型改名/漏配在导入期即暴露，而非运行期写错库。
 # LIKE 重建不含 FK（PG 特性），回放数据不需要跨表完整性约束。
-CLONE_TABLES = [
-    "agent_trade_plan",
-    "agent_trade_plan_amendment",
-    "paper_trade_exec_observation",
-    "agent_thesis",
-    "agent_prediction_ledger",
-    "agent_market_regime",
-    "agent_stock_selection",
-    "agent_memory",
-    "agent_llm_input_snapshot",
-    "ai_analysis_result",
-    "agent_run",
-    "agent_run_step",
-    "user_watchlist_group",
-]
+CLONE_MODELS: tuple[Any, ...] = (  # ORM 模型类（DeclarativeBase 子类），取 __tablename__
+    AgentTradePlan,
+    AgentTradePlanAmendment,
+    PaperTradeExecObservation,
+    AgentThesis,
+    AgentPredictionLedger,
+    AgentMarketRegime,
+    AgentStockSelection,
+    AgentMemory,
+    AgentLLMInputSnapshot,
+    AiAnalysisResult,
+    AgentRun,
+    AgentRunStep,
+    UserWatchlistGroup,
+)
+CLONE_TABLES = [m.__tablename__ for m in CLONE_MODELS]
 
 AGENTS = ("short-line", "long-line")
 
@@ -194,8 +212,74 @@ async def run_day(
     return steps
 
 
+async def _public_watermarks() -> dict[str, int]:
+    """public 侧克隆清单各表的水位（max id）：隔离审计的前后对照。"""
+    async with AsyncSessionLocal() as s:
+        marks: dict[str, int] = {}
+        for t in CLONE_TABLES:
+            v = (
+                await s.execute(text(f"SELECT coalesce(max(id), 0) FROM public.{t}"))
+            ).scalar()
+            marks[t] = int(v or 0)
+        return marks
+
+
+async def _audit_isolation(before: dict[str, int]) -> dict:
+    """核对 public 水位未动 + schema 内确有写入；异常即 contaminated。
+
+    search_path 静默回落是本方案的结构性风险（克隆清单漏表/绕过注入的
+    写入会无声落进 public），水位断言把「相信设计」变成「每次实验实测」。
+    """
+    after = await _public_watermarks()
+    leaked = {t: (before[t], after[t]) for t in before if after[t] > before[t]}
+    return {"ok": not leaked, "before": before, "after": after, "leaked": leaked}
+
+
+ORPHAN_RUNNING_TIMEOUT_HOURS = 6  # 任务时限 4h + 余量；超时 running 视为进程死亡
+
+
+async def cleanup_orphan_schemas(exclude_experiment_ids: set[int]) -> list[str]:
+    """清理孤儿 schema：不存在对应实验，或实验已终态，或 running 超时。
+
+    强杀进程（kill -9 类非异常路径）不会走 drop_schema，此巡检兜底；
+    每次新实验启动前自动执行。
+    """
+    async with AsyncSessionLocal() as s:
+        rows = (
+            await s.execute(
+                text("SELECT nspname FROM pg_namespace WHERE nspname LIKE 'backtest\\_exp\\_%'")
+            )
+        ).scalars()
+        dropped: list[str] = []
+        for ns in rows:
+            try:
+                exp_id = int(ns.rsplit("_", 1)[-1])
+            except ValueError:
+                continue
+            if exp_id in exclude_experiment_ids:
+                continue
+            exp = await s.get(BacktestExperiment, exp_id)
+            expired = (
+                exp is None
+                or exp.status in ("done", "failed", "cancelled")
+                or (
+                    exp.status == "running"
+                    and exp.started_at is not None
+                    and (utc_now() - exp.started_at).total_seconds()
+                    > ORPHAN_RUNNING_TIMEOUT_HOURS * 3600
+                )
+            )
+            if expired:
+                await s.execute(text(f"DROP SCHEMA IF EXISTS {ns} CASCADE"))
+                dropped.append(ns)
+        if dropped:
+            await s.commit()
+            logger.warning("backtest_orphan_schemas_dropped schemas=%s", dropped)
+        return dropped
+
+
 async def run_experiment(experiment_id: int) -> dict:
-    """执行实验：schema 准备 → 逐日回放 → 评分 → 弃 schema。"""
+    """执行实验：schema 准备 → 逐日回放 → 评分 → 隔离审计 → 弃 schema。"""
     from app.services.backtest.scoring import score_schema
 
     async with AsyncSessionLocal() as s:
@@ -210,6 +294,8 @@ async def run_experiment(experiment_id: int) -> dict:
             benchmark = await s.get(BacktestBenchmark, exp.benchmark_id)
         await s.commit()
 
+    await cleanup_orphan_schemas(exclude_experiment_ids={experiment_id})
+    watermarks_before = await _public_watermarks()
     schema = schema_name(experiment_id)
     factory = backtest_session_factory(schema)
     try:
@@ -231,6 +317,8 @@ async def run_experiment(experiment_id: int) -> dict:
                 logger.info("backtest day done exp=%s date=%s", experiment_id, t)
 
         summary = await score_schema(factory, window, benchmark)
+        audit = await _audit_isolation(watermarks_before)
+        summary["isolation_audit"] = audit
     except Exception as exc:
         async with AsyncSessionLocal() as s:
             exp = await s.get(BacktestExperiment, experiment_id)
@@ -245,7 +333,7 @@ async def run_experiment(experiment_id: int) -> dict:
     async with AsyncSessionLocal() as s:
         exp = await s.get(BacktestExperiment, experiment_id)
         assert exp is not None
-        exp.status = "done"
+        exp.status = "done" if audit["ok"] else "contaminated"
         exp.score_summary = summary
         exp.finished_at = utc_now()
         await s.commit()

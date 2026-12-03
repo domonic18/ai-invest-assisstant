@@ -1,6 +1,6 @@
 """回放回测 M1 单测：会话工厂上下文隔离 + 指标引擎纯函数。"""
 
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -213,3 +213,48 @@ class TestInsightPrompt:
         )
         dumped = ex.model_dump()
         assert dumped["findings"][0]["severity"] == "high"
+
+
+@pytest.mark.unit
+class TestCloneTableDerivation:
+    def test_clone_tables_derived_from_models(self) -> None:
+        """清单从 ORM 模型派生：模型改名/漏配在导入期暴露，而非运行期写错库。"""
+        from app.services.backtest.runner import CLONE_MODELS, CLONE_TABLES
+
+        assert len(CLONE_MODELS) == 13
+        assert CLONE_TABLES == [m.__tablename__ for m in CLONE_MODELS]
+        # 关键进化表必须在列（新增进化表模型须同步加入 CLONE_MODELS）
+        for required in (
+            "agent_memory",
+            "agent_market_regime",
+            "agent_prediction_ledger",
+            "agent_trade_plan",
+            "ai_analysis_result",
+            "agent_run",
+        ):
+            assert required in CLONE_TABLES
+
+
+@pytest.mark.unit
+class TestIsolationAudit:
+    @pytest.mark.asyncio
+    async def test_audit_detects_public_leak(self) -> None:
+        """public 水位动了 → leaked 记录差值，审计不通过。"""
+        from app.services.backtest import runner
+
+        before = {"agent_memory": 174, "agent_run": 282}
+        after = {"agent_memory": 175, "agent_run": 282}
+        with patch.object(runner, "_public_watermarks", AsyncMock(return_value=after)):
+            audit = await runner._audit_isolation(before)
+        assert audit["ok"] is False
+        assert audit["leaked"] == {"agent_memory": (174, 175)}
+
+    @pytest.mark.asyncio
+    async def test_audit_passes_when_untouched(self) -> None:
+        from app.services.backtest import runner
+
+        marks = {"agent_memory": 174}
+        with patch.object(runner, "_public_watermarks", AsyncMock(return_value=dict(marks))):
+            audit = await runner._audit_isolation(marks)
+        assert audit["ok"] is True
+        assert audit["leaked"] == {}
