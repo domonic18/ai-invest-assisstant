@@ -1,0 +1,243 @@
+"""PlanGate 策略层单测：档位机械推导 + 执法纯函数 + 拒绝回流。"""
+
+from datetime import date
+from typing import Any
+
+import pytest
+
+from app.services.trading.agent_plan_gate import (
+    MarketPolicySnapshot,
+    derive_policy_snapshot,
+    gate_plans,
+)
+from app.services.trading.agent_plan_schemas import (
+    AgentDailyPlanContent,
+    PlanSelectionItem,
+    PlanTradePlanItem,
+    RegimeCheckReview,
+)
+
+
+def _plan(**kw: Any) -> PlanTradePlanItem:
+    base: dict[str, Any] = {
+        "stock_code": "300001",
+        "plan_type": "buy",
+        "strategy": "s",
+        "buy_zone_low": 10.0,
+        "buy_zone_high": 10.5,
+        "target_price": None,
+        "stop_loss": 9.5,
+        "position_pct": 10.0,
+        "basis": "b",
+        "thesis_ref": None,
+        "max_wait_days": None,
+    }
+    base.update(kw)
+    return PlanTradePlanItem(**base)
+
+
+def _content(
+    plans: list[PlanTradePlanItem],
+    selections: list[PlanSelectionItem] | None = None,
+    stand_aside: str | None = None,
+) -> AgentDailyPlanContent:
+    return AgentDailyPlanContent(
+        trade_date="2026-10-15",
+        regime_check=RegimeCheckReview(stance="maintain", rationale="r"),
+        thesis_reviews=[],
+        theses=[],
+        selections=selections or [],
+        plans=plans,
+        stand_aside_reason=stand_aside,
+    )
+
+
+@pytest.mark.unit
+class TestDerivePolicySnapshot:
+    def test_banned_crash_with_turnover_surge(self) -> None:
+        """10-15 实测口径：5108 家下跌 + 环比 15.5% → banned。"""
+        snap = derive_policy_snapshot(down_count=5108, volume_ratio=0.99, turnover_change_pct=15.46)
+        assert snap.tier == "banned"
+
+    def test_banned_crash_with_volume_ratio(self) -> None:
+        snap = derive_policy_snapshot(down_count=5200, volume_ratio=1.2, turnover_change_pct=2.0)
+        assert snap.tier == "banned"
+
+    def test_crash_without_amplification_is_not_banned(self) -> None:
+        """缩量大跌未杀恐慌盘 → 不进 banned（同抗跌池口径双条件）。"""
+        snap = derive_policy_snapshot(down_count=5108, volume_ratio=0.9, turnover_change_pct=-5.0)
+        assert snap.tier == "normal"
+
+    def test_crash_with_missing_amplification_fail_closed(self) -> None:
+        """大杀日已确认而量能/环比双缺 → fail-closed 取严按 banned。"""
+        snap = derive_policy_snapshot(down_count=5108, volume_ratio=None, turnover_change_pct=None)
+        assert snap.tier == "banned"
+
+    def test_missing_breadth_not_banned(self) -> None:
+        """breadth 无当日行 → 无大杀日信号，不触发 banned。"""
+        snap = derive_policy_snapshot(down_count=None, volume_ratio=None, turnover_change_pct=None)
+        assert snap.tier == "normal"
+
+    def test_boundary_5000_not_banned(self) -> None:
+        snap = derive_policy_snapshot(down_count=5000, volume_ratio=1.5, turnover_change_pct=12.0)
+        assert snap.tier == "normal"
+
+    def test_restricted_decline_phase_with_warn(self) -> None:
+        snap = derive_policy_snapshot(
+            down_count=1000,
+            volume_ratio=1.0,
+            turnover_change_pct=1.0,
+            regime_phase="下降趋势",
+            daily_stance="warn",
+        )
+        assert snap.tier == "restricted"
+
+    def test_restricted_ebb_phase_substring_match(self) -> None:
+        """phase 是 LLM 自由文本，子串匹配覆盖「情绪退潮期」等表述。"""
+        snap = derive_policy_snapshot(
+            down_count=1000,
+            volume_ratio=None,
+            turnover_change_pct=None,
+            regime_phase="情绪退潮期",
+            daily_stance="suggest_transfer",
+        )
+        assert snap.tier == "restricted"
+
+    def test_decline_phase_with_maintain_is_normal(self) -> None:
+        snap = derive_policy_snapshot(
+            down_count=1000,
+            volume_ratio=None,
+            turnover_change_pct=None,
+            regime_phase="下降趋势",
+            daily_stance="maintain",
+        )
+        assert snap.tier == "normal"
+
+    def test_warn_without_decline_phase_is_normal(self) -> None:
+        snap = derive_policy_snapshot(
+            down_count=1000,
+            volume_ratio=None,
+            turnover_change_pct=None,
+            regime_phase="修复反弹期",
+            daily_stance="warn",
+        )
+        assert snap.tier == "normal"
+
+    def test_banned_beats_restricted(self) -> None:
+        snap = derive_policy_snapshot(
+            down_count=5108,
+            volume_ratio=1.3,
+            turnover_change_pct=None,
+            regime_phase="退潮期",
+            daily_stance="warn",
+        )
+        assert snap.tier == "banned"
+
+
+@pytest.mark.unit
+class TestGatePlans:
+    def test_normal_passthrough(self) -> None:
+        content = _content([_plan()])
+        snap = MarketPolicySnapshot(tier="normal", reason="r")
+        out = gate_plans(content, snap)
+        assert out.rejected == {}
+        assert out.scaled == {}
+        assert out.content.plans[0].position_pct == 10.0
+
+    def test_banned_rejects_all_buys_keeps_sells(self) -> None:
+        content = _content([_plan(), _plan(stock_code="600001", plan_type="sell")])
+        snap = MarketPolicySnapshot(tier="banned", reason="放量大杀日")
+        out = gate_plans(content, snap)
+        assert out.rejected == {"300001": "放量大杀日，禁新开仓"}
+        assert len(out.content.plans) == 1
+        assert out.content.plans[0].plan_type == "sell"
+
+    def test_banned_all_rejected_fills_stand_aside(self) -> None:
+        """buy 全拒且 selections 为空 → 回填空仓原因（保持 schema 双空不变式）。"""
+        content = _content([_plan()])
+        snap = MarketPolicySnapshot(tier="banned", reason="放量大杀日")
+        out = gate_plans(content, snap)
+        assert out.content.plans == []
+        assert "PlanGate(banned)" in (out.content.stand_aside_reason or "")
+
+    def test_restricted_scales_position_by_factor(self) -> None:
+        content = _content([_plan(position_pct=10.0)])
+        snap = MarketPolicySnapshot(tier="restricted", reason="regime=下降趋势")
+        out = gate_plans(content, snap)
+        assert out.rejected == {}
+        assert out.scaled == {"300001": 3.0}
+        assert out.content.plans[0].position_pct == 3.0
+
+    def test_restricted_rejects_low_confidence_buy(self) -> None:
+        content = _content(
+            [_plan()],
+            selections=[PlanSelectionItem(stock_code="300001", reason="r", confidence=0.55)],
+        )
+        snap = MarketPolicySnapshot(tier="restricted", reason="regime=退潮")
+        out = gate_plans(content, snap)
+        assert "300001" in out.rejected
+        assert out.content.plans == []
+
+    def test_restricted_keeps_conf_at_threshold(self) -> None:
+        content = _content(
+            [_plan()],
+            selections=[PlanSelectionItem(stock_code="300001", reason="r", confidence=0.6)],
+        )
+        snap = MarketPolicySnapshot(tier="restricted", reason="regime=退潮")
+        out = gate_plans(content, snap)
+        assert out.rejected == {}
+        assert out.content.plans[0].position_pct == 3.0
+
+    def test_restricted_unknown_confidence_scales_only(self) -> None:
+        """继承类计划无当日选股置信度 → 仅缩仓不拒单。"""
+        content = _content([_plan()])
+        snap = MarketPolicySnapshot(tier="restricted", reason="regime=退潮")
+        out = gate_plans(content, snap)
+        assert out.rejected == {}
+        assert out.content.plans[0].position_pct == 3.0
+
+
+@pytest.mark.unit
+class TestApplyPlanGateOrchestration:
+    """编排入口：仅在发生拒绝/缩仓时才写拒绝沉淀。"""
+
+    async def _run(self, tier: str) -> tuple[dict, Any, Any]:
+        from unittest.mock import AsyncMock, patch
+
+        from app.services.trading import agent_plan_gate
+
+        snap = MarketPolicySnapshot(tier=tier, reason="r")  # type: ignore[arg-type]
+        content = _content([_plan()])
+        session = AsyncMock()
+        with (
+            patch.object(agent_plan_gate, "collect_policy_snapshot", AsyncMock(return_value=snap)),
+            patch.object(agent_plan_gate, "sediment_gate_rejection", AsyncMock()) as mock_sediment,
+        ):
+            _, summary = await agent_plan_gate.apply_plan_gate(
+                session,
+                agent_key="short-line",
+                trade_date=date(2026, 10, 15),
+                content=content,
+                plan_input={},
+            )
+        return summary, session, mock_sediment
+
+    @pytest.mark.asyncio
+    async def test_banned_rejects_and_sediments(self) -> None:
+        summary, _session, mock_sediment = await self._run("banned")
+        assert summary["tier"] == "banned"
+        assert summary["rejected"] == {"300001": "r，禁新开仓"}
+        mock_sediment.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_normal_skips_sediment(self) -> None:
+        summary, _session, mock_sediment = await self._run("normal")
+        assert summary["tier"] == "normal"
+        assert summary["rejected"] == {}
+        mock_sediment.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_restricted_scale_triggers_sediment(self) -> None:
+        summary, _session, mock_sediment = await self._run("restricted")
+        assert summary["scaled"] == {"300001": 3.0}
+        mock_sediment.assert_awaited_once()

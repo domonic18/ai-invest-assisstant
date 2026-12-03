@@ -288,6 +288,10 @@ class TestGenerateDailyPlan:
                 return_value=(content, {}),
             ),
             patch(
+                "app.services.trading.agent_plan_service.agent_plan_gate.apply_plan_gate",
+                AsyncMock(return_value=(content, {})),
+            ) as gate_mock,
+            patch(
                 "app.repositories.review.ai_analysis_repository.insert_result",
                 AsyncMock(return_value=42),
             ) as insert_mock,
@@ -303,6 +307,7 @@ class TestGenerateDailyPlan:
         assert result.cached is False
         assert result.dropped_codes == ["999999"]
         llm_mock.assert_awaited_once()
+        gate_mock.assert_awaited_once()
         insert_mock.assert_awaited_once()
         assert insert_mock.await_args.kwargs["skill_id"] == "trading-short-line"
         persist_mock.assert_awaited_once()
@@ -541,6 +546,12 @@ class TestRecorderWiring:
                 return_value=(content, {}),
             ),
             patch(
+                "app.services.trading.agent_plan_service.agent_plan_gate.apply_plan_gate",
+                AsyncMock(
+                    return_value=(content, {"tier": "normal", "reason": "r", "rejected": {}})
+                ),
+            ),
+            patch(
                 "app.repositories.review.ai_analysis_repository.insert_result",
                 AsyncMock(return_value=42),
             ),
@@ -566,10 +577,11 @@ class TestRecorderWiring:
         assert summary["price_violations"] == {}
         assert summary["selections"] == 1
         assert summary["plans"] == 1
+        assert summary["plan_gate_tier"] == "normal"
         # input.* 步骤由 collect_plan_input 记录：recorder 透传
         assert collect_mock.await_args.kwargs["recorder"] is rec
         step_keys = [call.args[0] for call in rec.step.call_args_list]
-        assert step_keys == ["precheck", "llm", "validate", "persist"]
+        assert step_keys == ["precheck", "llm", "validate", "gate", "persist"]
 
 
 @pytest.mark.unit
