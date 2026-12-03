@@ -14,6 +14,13 @@ from app.services.trading.memory_consolidation import (
 
 _ON_DATE = date(2026, 12, 1)
 
+#: 链路核对用的固定检查时刻（UTC）：13:00 = 北京 21:00（已过 19:35 护栏，全项核对）
+_NOW_EVENING = datetime(2026, 12, 1, 13, 0, tzinfo=timezone.utc)
+#: 北京 19:20 —— 每日计划尚未到点（19:35 护栏前）
+_NOW_BEFORE_PLAN = datetime(2026, 12, 1, 11, 20, tzinfo=timezone.utc)
+#: 北京 19:35:00 —— 护栏边界（含边界即核对）
+_NOW_AT_GUARD = datetime(2026, 12, 1, 11, 35, tzinfo=timezone.utc)
+
 
 def _session_with_rows(rows) -> AsyncMock:
     session = AsyncMock()
@@ -158,7 +165,9 @@ class TestCheckPostCloseChain:
             market_ok=True, snapshot_ok=True, plan_ok=True
         )
         with repo, snap, plan:
-            missing = await memory_consolidation.check_post_close_chain(session, _ON_DATE)
+            missing = await memory_consolidation.check_post_close_chain(
+                session, _ON_DATE, now=_NOW_EVENING
+            )
         assert missing == []
 
     @pytest.mark.asyncio
@@ -168,8 +177,36 @@ class TestCheckPostCloseChain:
             market_ok=False, snapshot_ok=False, plan_ok=False
         )
         with repo, snap, plan:
-            missing = await memory_consolidation.check_post_close_chain(session, _ON_DATE)
+            missing = await memory_consolidation.check_post_close_chain(
+                session, _ON_DATE, now=_NOW_EVENING
+            )
         items = {m["item"] for m in missing}
         assert items == {"大盘复盘", "预测登记", "交易复盘", "每日计划"}
         assert any("alpha" in m["detail"] for m in missing)
         assert any("beta" in m["detail"] for m in missing)
+
+    @pytest.mark.asyncio
+    async def test_plan_skipped_before_guard(self) -> None:
+        """19:35 前每日计划未到点：即使无计划产出也不报缺项（19:15 整理轮场景）。"""
+        session = self._chain_session(count_value=2)
+        repo, snap, plan = self._chain_patches(
+            market_ok=True, snapshot_ok=True, plan_ok=False
+        )
+        with repo, snap, plan:
+            missing = await memory_consolidation.check_post_close_chain(
+                session, _ON_DATE, now=_NOW_BEFORE_PLAN
+            )
+        assert missing == []
+
+    @pytest.mark.asyncio
+    async def test_plan_checked_at_guard_boundary(self) -> None:
+        """19:35:00 起每日计划纳入核对（20:35 全项轮场景）。"""
+        session = self._chain_session(count_value=2)
+        repo, snap, plan = self._chain_patches(
+            market_ok=True, snapshot_ok=True, plan_ok=False
+        )
+        with repo, snap, plan:
+            missing = await memory_consolidation.check_post_close_chain(
+                session, _ON_DATE, now=_NOW_AT_GUARD
+            )
+        assert {m["item"] for m in missing} == {"每日计划"}
