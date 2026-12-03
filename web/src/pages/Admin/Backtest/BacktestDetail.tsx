@@ -1,13 +1,10 @@
-import { useMutation, useQuery } from '@tanstack/react-query'
+import { useQuery } from '@tanstack/react-query'
 import {
   Alert,
-  Button,
   Card,
   Col,
-  Collapse,
   Descriptions,
   Row,
-  Select,
   Space,
   Spin,
   Statistic,
@@ -15,19 +12,14 @@ import {
   Tag,
   Timeline,
   Typography,
-  message,
 } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
 import { useState } from 'react'
 import { useParams } from 'react-router-dom'
 
-import {
-  analyzeBacktestExperiment,
-  fetchBacktestExperimentDetail,
-  fetchBacktestExperiments,
-  type BacktestExperimentDetail,
-  type BacktestPlanItem,
-} from '../../../api/backtest'
+import { fetchBacktestExperimentDetail, type BacktestPlanItem } from '../../../api/backtest'
+import { BacktestCompare } from './BacktestCompare'
+import { BacktestInsights } from './BacktestInsights'
 import { PlanKlineChart } from './PlanKlineChart'
 
 const STEP_LABEL: Record<string, string> = {
@@ -37,6 +29,7 @@ const STEP_LABEL: Record<string, string> = {
   plan_short_line: '短线计划',
   plan_long_line: '长线计划',
 }
+
 
 function planBrief(metrics: Record<string, unknown>): string {
   const plans = (metrics['plans'] as Array<Record<string, unknown>>) ?? []
@@ -51,6 +44,7 @@ function planBrief(metrics: Record<string, unknown>): string {
     .join('；')
   return `${plans.length} 笔：${brief} ${regimeTxt}`
 }
+
 
 const planColumns: ColumnsType<BacktestPlanItem> = [
   { title: '日期', dataIndex: 'planDate', width: 100 },
@@ -87,92 +81,9 @@ const planColumns: ColumnsType<BacktestPlanItem> = [
   },
 ]
 
-function BaselineSelect({
-  current,
-  baselineId,
-  onChange,
-}: {
-  current: BacktestExperimentDetail
-  baselineId: number | null
-  onChange: (v: number | null) => void
-}) {
-  const list = useQuery({
-    queryKey: ['backtest-experiments-all'],
-    queryFn: () => fetchBacktestExperiments({ page: 1, pageSize: 100 }),
-  })
-  return (
-    <Select
-      size="small"
-      allowClear
-      placeholder="选择对比基线实验"
-      style={{ minWidth: 220 }}
-      value={baselineId}
-      onChange={onChange}
-      options={(list.data?.items ?? [])
-        .filter((i) => i.id !== current.id && i.status === 'done')
-        .map((i) => ({ value: i.id, label: `#${i.id} ${i.name}` }))}
-    />
-  )
-}
-
-function CompareView({
-  current,
-  baselineId,
-}: {
-  current: BacktestExperimentDetail
-  baselineId: number | null
-}) {
-  const baseline = useQuery({
-    queryKey: ['backtest-experiment', String(baselineId ?? '')],
-    queryFn: () => fetchBacktestExperimentDetail(Number(baselineId)),
-    enabled: baselineId != null,
-  })
-  if (baselineId == null)
-    return <Typography.Text type="secondary">选择基线后显示指标 diff</Typography.Text>
-  if (baseline.isLoading) return <Spin />
-  const b = baseline.data
-  if (!b?.scoreSummary) return <Typography.Text type="secondary">基线无评分数据</Typography.Text>
-
-  const rows = [
-    ['预测命中', fmtRate(current.scoreSummary?.predictions?.hitRate), fmtRate(b.scoreSummary?.predictions?.hitRate)],
-    ['unverifiable', String(current.scoreSummary?.predictions?.unverifiable ?? '-'), String(b.scoreSummary?.predictions?.unverifiable ?? '-')],
-    ['计划等权pnl%', String(current.scoreSummary?.plans?.pnlEqualWeighted ?? '-'), String(b.scoreSummary?.plans?.pnlEqualWeighted ?? '-')],
-    ['regime 转移', String(current.scoreSummary?.regime?.transfers ?? '-'), String(b.scoreSummary?.regime?.transfers ?? '-')],
-    ['下降期开仓日', current.scoreSummary?.consistency?.downtrendDaysWithBuys ?? '-', b.scoreSummary?.consistency?.downtrendDaysWithBuys ?? '-'],
-    ['锚点通过', anchorPass(current.scoreSummary), anchorPass(b.scoreSummary)],
-  ]
-  return (
-    <Table
-      size="small"
-      pagination={false}
-      rowKey={(r: { metric: string }) => r.metric}
-      dataSource={rows.map((r) => ({ metric: r[0], cur: r[1], base: r[2] }))}
-      columns={[
-        { title: '指标', dataIndex: 'metric', width: 140 },
-        { title: `本实验 #${current.id}`, dataIndex: 'cur' },
-        { title: `基线 #${b.id}`, dataIndex: 'base' },
-      ]}
-    />
-  )
-}
-
-function fmtRate(v?: number | null): string {
-  return v == null ? '-' : `${(v * 100).toFixed(0)}%`
-}
-
-function anchorPass(summary?: { anchors?: Array<{ passed: boolean | null }> } | null): string {
-  const a = summary?.anchors ?? []
-  if (!a.length) return '-'
-  return `${a.filter((x) => x.passed === true).length}/${a.length}`
-}
-
 export function BacktestDetail() {
   const { id } = useParams<{ id: string }>()
   const [selectedPlan, setSelectedPlan] = useState<number | null>(null)
-  const [baselineId, setBaselineId] = useState<number | null>(null)
-  const analyze = useMutation({
-    mutationFn: () => analyzeBacktestExperiment(Number(id)),
-  })
   const detail = useQuery({
     queryKey: ['backtest-experiment', id],
     queryFn: () => fetchBacktestExperimentDetail(Number(id)),
@@ -285,51 +196,12 @@ export function BacktestDetail() {
         </Row>
       )}
 
-      <Card size="small" title="洞察（离线分析）"
-        extra={
-          <Button
-            size="small"
-            disabled={d.status !== 'done'}
-            onClick={() =>
-              analyze.mutate(undefined, {
-                onSuccess: () => {
-                  message.success('洞察分析已派发')
-                  setTimeout(() => detail.refetch(), 8000)
-                },
-                onError: (e: Error) => message.error(e.message),
-              })
-            }
-          >
-            生成洞察
-          </Button>
-        }
-      >
-        {(d.findings ?? []).length ? (
-          <Collapse
-            size="small"
-            items={(d.findings ?? []).map((f, i) => ({
-              key: i,
-              label: (
-                <Space>
-                  <Tag color={f.severity === 'high' ? 'error' : f.severity === 'medium' ? 'warning' : 'default'}>
-                    {f.severity}
-                  </Tag>
-                  {f.phenomenon}
-                </Space>
-              ),
-              children: (
-                <Descriptions size="small" column={1}>
-                  <Descriptions.Item label="证据">{f.evidence}</Descriptions.Item>
-                  <Descriptions.Item label="根因假设">{f.rootCauseHypothesis}</Descriptions.Item>
-                  <Descriptions.Item label="方法论候选">{f.methodologyCandidate}</Descriptions.Item>
-                </Descriptions>
-              ),
-            }))}
-          />
-        ) : (
-          <Typography.Text type="secondary">暂无（点「生成洞察」派发离线分析）</Typography.Text>
-        )}
-      </Card>
+      <BacktestInsights
+        experimentId={d.id}
+        status={d.status}
+        findings={d.findings}
+        onAnalyzed={() => detail.refetch()}
+      />
 
       {s?.planItems?.length ? (
         <Card size="small" title="计划与行情（点击行查看 K 线叠加）">
@@ -348,13 +220,7 @@ export function BacktestDetail() {
         </Card>
       ) : null}
 
-      <Card
-        size="small"
-        title="与基线对比"
-        extra={<BaselineSelect current={d} baselineId={baselineId} onChange={setBaselineId} />}
-      >
-        <CompareView current={d} baselineId={baselineId} />
-      </Card>
+      <BacktestCompare current={d} />
 
       <Card title="逐日时间线" size="small">
         <Timeline
