@@ -472,6 +472,7 @@ def _result_to_dict(result: CollectResult) -> dict[str, Any]:
 
 @app.task(
     bind=True,
+    base=LogAwareTask,
     name="collector.celery_tasks.run_backtest_experiment",
     soft_time_limit=get_settings().backtest_run_soft_time_limit,
     time_limit=get_settings().backtest_run_time_limit,
@@ -501,6 +502,7 @@ def run_backtest_experiment(self: LogAwareTask, experiment_id: int) -> dict[str,
 
 @app.task(
     bind=True,
+    base=LogAwareTask,
     name="collector.celery_tasks.analyze_backtest_experiment",
     soft_time_limit=get_settings().backtest_analyze_soft_time_limit,
     time_limit=get_settings().backtest_analyze_time_limit,
