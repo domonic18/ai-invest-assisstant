@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from app.core.clock import utc_now
 from app.core.config import get_settings
-from app.core.database import AsyncSessionLocal, session_factory_override
+from app.core.database import AsyncSessionLocal, Base, session_factory_override
 from app.models.agent_evolution import (
     AgentLLMInputSnapshot,
     AgentMarketRegime,
@@ -42,7 +42,7 @@ logger = logging.getLogger(__name__)
 # schema 内克隆的表：进化 9 张 + 运行审计 2 张 + 计划持久化触达的自选分组。
 # 从 ORM 模型类派生（非裸表名）：模型改名/漏配在导入期即暴露，而非运行期写错库。
 # LIKE 重建不含 FK（PG 特性），回放数据不需要跨表完整性约束。
-CLONE_MODELS: tuple[Any, ...] = (  # ORM 模型类（DeclarativeBase 子类），取 __tablename__
+CLONE_MODELS: tuple[type[Base], ...] = (  # ORM 模型类，取 __tablename__
     AgentTradePlan,
     AgentTradePlanAmendment,
     PaperTradeExecObservation,
@@ -217,9 +217,7 @@ async def _public_watermarks() -> dict[str, int]:
     async with AsyncSessionLocal() as s:
         marks: dict[str, int] = {}
         for t in CLONE_TABLES:
-            v = (
-                await s.execute(text(f"SELECT coalesce(max(id), 0) FROM public.{t}"))
-            ).scalar()
+            v = (await s.execute(text(f"SELECT coalesce(max(id), 0) FROM public.{t}"))).scalar()
             marks[t] = int(v or 0)
         return marks
 

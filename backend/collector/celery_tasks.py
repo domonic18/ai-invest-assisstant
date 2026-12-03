@@ -19,6 +19,7 @@ from curl_cffi.requests import Session as CffiSession
 from sqlalchemy import select
 
 from app.constants.collector import CollectorStatus
+from app.core.config import get_settings
 from app.core.database import AsyncSessionLocal
 from app.models.collector_dead_letter import CollectorDeadLetter
 from app.models.collector_log import CollectorLog
@@ -472,8 +473,8 @@ def _result_to_dict(result: CollectResult) -> dict[str, Any]:
 @app.task(
     bind=True,
     name="collector.celery_tasks.run_backtest_experiment",
-    soft_time_limit=14400,
-    time_limit=15000,
+    soft_time_limit=get_settings().backtest_run_soft_time_limit,
+    time_limit=get_settings().backtest_run_time_limit,
 )
 def run_backtest_experiment(self: LogAwareTask, experiment_id: int) -> dict[str, Any]:
     """后台执行回放回测实验（docs/arch/12 §5 M2 编排层）。
@@ -501,8 +502,8 @@ def run_backtest_experiment(self: LogAwareTask, experiment_id: int) -> dict[str,
 @app.task(
     bind=True,
     name="collector.celery_tasks.analyze_backtest_experiment",
-    soft_time_limit=600,
-    time_limit=660,
+    soft_time_limit=get_settings().backtest_analyze_soft_time_limit,
+    time_limit=get_settings().backtest_analyze_time_limit,
 )
 def analyze_backtest_experiment(self: LogAwareTask, experiment_id: int) -> dict[str, Any]:
     """离线洞察分析：评分+逐日摘要 → LLM 结构化问题清单（方案 #12 §4.5）。"""

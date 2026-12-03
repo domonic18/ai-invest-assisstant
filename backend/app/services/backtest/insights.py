@@ -15,6 +15,8 @@ from sqlalchemy import select
 from app.core.database import AsyncSessionLocal
 from app.models.backtest import BacktestDayLog, BacktestExperiment
 
+# 复用复盘任务的 LLM 绑定（同类结构化分析；避免为回测洞察单建绑定行，
+# 配额与用量归因到 market_daily_review）。独立绑定需求出现时再拆。
 TASK_KEY = "market_daily_review"
 
 
