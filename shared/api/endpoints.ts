@@ -386,5 +386,12 @@ export const ENDPOINTS = {
       `${API_BASE}/admin/paper-trade/accounts/${id}/enabled`,
     agentRuns: `${API_BASE}/admin/agent-runs`,
     agentRun: (id: number | string) => `${API_BASE}/admin/agent-runs/${id}`,
+    backtestExperiments: `${API_BASE}/admin/backtest/experiments`,
+    backtestExperiment: (id: number | string) =>
+      `${API_BASE}/admin/backtest/experiments/${id}`,
+    backtestBenchmarks: `${API_BASE}/admin/backtest/benchmarks`,
+    backtestAnalyze: (id: number | string) =>
+      `${API_BASE}/admin/backtest/experiments/${id}/analyze`,
+    backtestKline: `${API_BASE}/admin/backtest/kline`,
   },
 } as const

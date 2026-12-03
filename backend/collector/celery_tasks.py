@@ -19,6 +19,7 @@ from curl_cffi.requests import Session as CffiSession
 from sqlalchemy import select
 
 from app.constants.collector import CollectorStatus
+from app.core.config import get_settings
 from app.core.database import AsyncSessionLocal
 from app.models.collector_dead_letter import CollectorDeadLetter
 from app.models.collector_log import CollectorLog
@@ -467,3 +468,51 @@ def _result_to_dict(result: CollectResult) -> dict[str, Any]:
         "finished_at": result.finished_at.isoformat() if result.finished_at else None,
         "metadata": result.metadata or {},
     }
+
+
+@app.task(
+    bind=True,
+    name="collector.celery_tasks.run_backtest_experiment",
+    soft_time_limit=get_settings().backtest_run_soft_time_limit,
+    time_limit=get_settings().backtest_run_time_limit,
+)
+def run_backtest_experiment(self: LogAwareTask, experiment_id: int) -> dict[str, Any]:
+    """后台执行回放回测实验（docs/arch/12 §5 M2 编排层）。
+
+    heavy 队列、时限放宽到 4h（长窗口全程约 2-5 分钟/交易日）；实验状态与
+    错误自落 backtest_experiment（runner 内建），不走采集死信链路。
+    """
+    configure_logging()
+
+    async def _execute() -> dict[str, Any]:
+        from app.services.backtest.runner import run_experiment
+
+        summary = await run_experiment(experiment_id)
+        return {
+            "experiment_id": experiment_id,
+            "status": "done",
+            "predictions": summary.get("predictions"),
+            "anchors": summary.get("anchors"),
+        }
+
+    loop = self._ensure_loop()
+    return loop.run_until_complete(_execute())
+
+
+@app.task(
+    bind=True,
+    name="collector.celery_tasks.analyze_backtest_experiment",
+    soft_time_limit=get_settings().backtest_analyze_soft_time_limit,
+    time_limit=get_settings().backtest_analyze_time_limit,
+)
+def analyze_backtest_experiment(self: LogAwareTask, experiment_id: int) -> dict[str, Any]:
+    """离线洞察分析：评分+逐日摘要 → LLM 结构化问题清单（方案 #12 §4.5）。"""
+    configure_logging()
+
+    async def _execute() -> dict[str, Any]:
+        from app.services.backtest.insights import analyze_experiment
+
+        return await analyze_experiment(experiment_id)
+
+    loop = self._ensure_loop()
+    return loop.run_until_complete(_execute())

@@ -7,6 +7,7 @@ from pydantic import Field
 
 from app.schemas.base import CamelModel
 from app.schemas.skill import SkillFile
+from app.services.trading.agent_review_periods import ReviewScope
 
 
 class PaperTradeCashInfo(CamelModel):
@@ -548,7 +549,7 @@ class TradingAgentReviewGenerateRequest(CamelModel):
 
     period: Literal["day", "week", "month", "quarter", "half_year", "year"] | None = None
     trade_date: date | None = None
-    scope: Literal["current", "previous"] = "current"
+    scope: ReviewScope = "current"
     start_date: date | None = None
     end_date: date | None = None
     regenerate: bool = False
@@ -559,7 +560,7 @@ class TradingReviewCompareWindow(CamelModel):
 
     period: Literal["day", "week", "month", "quarter", "half_year", "year"] | None = None
     trade_date: date | None = None
-    scope: Literal["current", "previous"] = "current"
+    scope: ReviewScope = "current"
     start_date: date | None = None
     end_date: date | None = None
 
@@ -730,9 +731,7 @@ class TradingAgentObservationPage(CamelModel):
     page: int
     page_size: int
     items: list[TradingAgentObservationItem] = []
-    summary: TradingAgentObservationSummary = Field(
-        default_factory=TradingAgentObservationSummary
-    )
+    summary: TradingAgentObservationSummary = Field(default_factory=TradingAgentObservationSummary)
 
 
 class AgentSelectionItem(CamelModel):

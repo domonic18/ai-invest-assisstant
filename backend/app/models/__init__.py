@@ -17,6 +17,15 @@ from app.models.agent_run import AgentRun, AgentRunStep
 from app.models.agent_trading import AgentMemory, AgentStockSelection, AgentTradePlan
 from app.models.ai_analysis_result import AiAnalysisResult
 from app.models.assistant_session import AssistantSession
+from app.models.backtest import (
+    BacktestBenchmark as BacktestBenchmark,
+)
+from app.models.backtest import (
+    BacktestDayLog as BacktestDayLog,
+)
+from app.models.backtest import (
+    BacktestExperiment as BacktestExperiment,
+)
 from app.models.capital_fund_flow_sector import SectorFundFlow
 from app.models.capital_fund_flow_stock import FundFlow
 from app.models.chain_alert import ChainAlert
