@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from app.core.clock import utc_now
 from app.core.config import get_settings
 from app.core.database import AsyncSessionLocal, Base, session_factory_override
+from app.core.locking import lock_namespace
 from app.models.agent_evolution import (
     AgentLLMInputSnapshot,
     AgentMarketRegime,
@@ -58,6 +59,13 @@ CLONE_MODELS: tuple[type[Base], ...] = (  # ORM 模型类，取 __tablename__
     UserWatchlistGroup,
 )
 CLONE_TABLES = [m.__tablename__ for m in CLONE_MODELS]
+
+# 水位审计表：晚间链路回放子树确实会写、且实验时段（白天/深夜）生产静默的表。
+# paper_trade_exec_observation（盘中 intraday 服务写）与 user_watchlist_group
+# （前端写）被外部进程正常写入，纳入必误报（nov-rebound 三实验实测），排除。
+AUDIT_TABLES = tuple(
+    t for t in CLONE_TABLES if t not in ("paper_trade_exec_observation", "user_watchlist_group")
+)
 
 AGENTS = ("short-line", "long-line")
 
@@ -216,7 +224,7 @@ async def _public_watermarks() -> dict[str, int]:
     """public 侧克隆清单各表的水位（max id）：隔离审计的前后对照。"""
     async with AsyncSessionLocal() as s:
         marks: dict[str, int] = {}
-        for t in CLONE_TABLES:
+        for t in AUDIT_TABLES:
             v = (await s.execute(text(f"SELECT coalesce(max(id), 0) FROM public.{t}"))).scalar()
             marks[t] = int(v or 0)
         return marks
@@ -301,7 +309,7 @@ async def run_experiment(experiment_id: int) -> dict:
         days = await _trading_days(*window)
         if not days:
             raise ValueError(f"窗口 {window} 无交易日")
-        with session_factory_override(factory):
+        with session_factory_override(factory), lock_namespace(schema):
             for i, t in enumerate(days):
                 # 链路幂等（regenerate 覆盖 / ledger、plan upsert / settle 跳过已结算），
                 # LLM 偶发「tool call 缺失」类失败整日重跑一次兜底（生产靠 celery 重试）
