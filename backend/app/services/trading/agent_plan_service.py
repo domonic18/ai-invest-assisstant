@@ -27,7 +27,12 @@ from app.core.locking import GENERATION_LOCK_TTL_SECONDS, redis_lock
 from app.models.paper_trade import TradingAgent
 from app.models.stock import StockBasic
 from app.repositories.review import ai_analysis_repository
-from app.services.trading import account_service, agent_plan_input, agent_plan_persist
+from app.services.trading import (
+    account_service,
+    agent_plan_gate,
+    agent_plan_input,
+    agent_plan_persist,
+)
 from app.services.trading.agent_plan_schemas import (
     AgentDailyPlanContent,
     PlanGenerateResult,
@@ -466,6 +471,20 @@ async def generate_daily_plan(
                 )
                 dropped = dropped + sorted(price_violations)
 
+            gate_summary: dict[str, Any] = {}
+            async with recorder.step(
+                "gate",
+                "PlanGate 策略门控（机械档位：banned 拒 buy / restricted 缩仓拒低置信）",
+                payload_builder=lambda: gate_summary,
+            ):
+                content, gate_summary = await agent_plan_gate.apply_plan_gate(
+                    session,
+                    agent_key=agent.agent_key,
+                    trade_date=resolved,
+                    content=content,
+                    plan_input=plan_input,
+                )
+
             cache_row_id: int | None = None
             evolution_counts: dict[str, Any] = {}
             async with recorder.step(
@@ -516,6 +535,8 @@ async def generate_daily_plan(
                 "stand_aside_reason": (content.stand_aside_reason or "")[:100] or None,
                 "dropped_codes": dropped,
                 "price_violations": price_violations,
+                "plan_gate_tier": gate_summary.get("tier"),
+                "plan_gate_rejected": sorted(gate_summary.get("rejected") or {}),
                 "model": llm_meta.get("model_name"),
                 "latency_ms": llm_meta.get("latency_ms"),
             },
