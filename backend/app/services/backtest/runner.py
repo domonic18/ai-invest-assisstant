@@ -7,6 +7,7 @@
 固化进 public.backtest_day_log（自包含可视化）。
 """
 
+import asyncio
 import json
 import logging
 from datetime import date
@@ -141,17 +142,26 @@ def _plan_summary(r: Any) -> dict:
 
 
 async def _log_day(experiment_id: int, trade_date: date, step: str, metrics: dict) -> None:
-    # day_log 永远写 public（显式用全局工厂，不经 override）
+    # day_log 永远写 public（显式用全局工厂，不经 override）；day 级重试会重写
+    # 同日步骤，upsert 覆盖 metrics
+    from sqlalchemy.dialects.postgresql import insert as pg_insert
+
     async with AsyncSessionLocal() as s:
-        s.add(
-            BacktestDayLog(
+        stmt = (
+            pg_insert(BacktestDayLog)
+            .values(
                 experiment_id=experiment_id,
                 trade_date=trade_date,
                 step=step,
                 status="ok",
                 metrics=metrics,
             )
+            .on_conflict_do_update(
+                constraint="uq_backtest_day_log",
+                set_={"status": "ok", "metrics": metrics},
+            )
         )
+        await s.execute(stmt)
         await s.commit()
 
 
@@ -209,7 +219,13 @@ async def run_experiment(experiment_id: int) -> dict:
             raise ValueError(f"窗口 {window} 无交易日")
         with session_factory_override(factory):
             for i, t in enumerate(days):
-                steps = await run_day(factory, t, force_weekly=(i == 0))
+                # 链路幂等（regenerate 覆盖 / ledger、plan upsert / settle 跳过已结算），
+                # LLM 偶发「tool call 缺失」类失败整日重跑一次兜底（生产靠 celery 重试）
+                try:
+                    steps = await run_day(factory, t, force_weekly=(i == 0))
+                except Exception:
+                    await asyncio.sleep(20)
+                    steps = await run_day(factory, t, force_weekly=(i == 0))
                 for step, metrics in steps.items():
                     await _log_day(experiment_id, t, step, metrics)
                 logger.info("backtest day done exp=%s date=%s", experiment_id, t)
