@@ -72,6 +72,9 @@ def _retry_countdown(options: dict[str, Any], retries: int) -> int:
     return int(min(base * (2**retries), cap))
 
 
+_process_loop: asyncio.AbstractEventLoop | None = None
+
+
 class AsyncTask(Task):
     """在子进程持久事件循环上运行异步代码的 Celery 任务基类。
 
@@ -81,16 +84,18 @@ class AsyncTask(Task):
     ``asyncpg.exceptions.InterfaceError: another operation is in progress``。
 
     每个子进程保持一个循环可消除这种跨循环连接复用，让连接池正常预热。
+    循环必须是进程级共享而非任务实例级：全局引擎连接池由进程内所有任务类
+    共用，若各任务类各持一个循环，后跑的任务会在别人的循环的连接上检出
+    （Future attached to a different loop）。
     """
 
-    _loop: asyncio.AbstractEventLoop | None = None
-
     def _ensure_loop(self) -> asyncio.AbstractEventLoop:
-        """返回子进程事件循环，必要时创建。"""
-        if self._loop is None or self._loop.is_closed():
-            self._loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(self._loop)
-        return self._loop
+        """返回子进程事件循环，必要时创建（进程内所有任务类共享）。"""
+        global _process_loop
+        if _process_loop is None or _process_loop.is_closed():
+            _process_loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(_process_loop)
+        return _process_loop
 
 
 class LogAwareTask(AsyncTask):
@@ -107,6 +112,10 @@ class LogAwareTask(AsyncTask):
         """重试耗尽或失败为永久性时被调用。"""
         try:
             payload = args[0] if args else {}
+            if not isinstance(payload, dict):
+                # 非 dict 参数任务（如 run_backtest_experiment(args=[exp_id])）：
+                # 包一层保住死信记录，失败状态由任务自身落库
+                payload = {"task": self.name, "args": list(args)}
             log_id = payload.get("log_id")
             task_name = payload.get("task", "unknown")
             error_msg = _truncate("".join(traceback.format_exception(exc)))
