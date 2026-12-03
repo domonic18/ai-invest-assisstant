@@ -8,7 +8,6 @@
 
 import argparse
 import asyncio
-import json
 from datetime import date
 
 from sqlalchemy import text
