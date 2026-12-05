@@ -32,6 +32,7 @@ const STANCE_META: Record<string, { label: string; color: string }> = {
   maintain: { label: '维持', color: 'green' },
   warn: { label: '预警', color: 'orange' },
   suggest_transfer: { label: '建议转移', color: 'red' },
+  suggest_entry: { label: '拐点前兆', color: 'purple' },
 }
 
 const VERDICT_META: Record<string, { label: string; color: string; icon: string }> = {

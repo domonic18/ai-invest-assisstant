@@ -6,7 +6,8 @@
   active 行（演化链表 prev_regime_id）；
 - **日度增量核对**：``run_daily_regime_check`` 挂在 18:35 复盘进化内环第三步
   ——对照当前 regime 的 transfer_conditions 逐条核对当日事实，输出
-  maintain / warn / suggest_transfer，结论落 ``ai_analysis_result``
+  maintain / warn / suggest_transfer / suggest_entry（拐点前兆，阶段不切换），
+  结论落 ``ai_analysis_result``
   (skill_id='market-regime-check') 供 19:30 计划复核互证与周度复盘串联。
   日度只预警不转移，转移以周度重判为准。
 
@@ -33,7 +34,7 @@ logger = structlog.get_logger(__name__)
 #: 日度核对产出的 skill_id（ai_analysis_result，供 API 与周度复盘串联查询）
 REGIME_CHECK_SKILL_ID = "market-regime-check"
 #: 核对契约版本（prompt/契约调整后旧缓存自动失效）
-CHECK_SCHEMA_VERSION = "1.0.0"
+CHECK_SCHEMA_VERSION = "1.1.0"
 #: LLM 任务槽位（与大盘复盘/预测登记共用绑定）
 TASK_KEY = "market_daily_review"
 
@@ -52,7 +53,12 @@ class RegimeCheckResult(BaseModel):
     """日度增量核对契约（日度只预警，不执行转移）。"""
 
     stance: str = Field(
-        description="maintain 无转移条件被触发 / warn 条件接近阈值 / suggest_transfer 条件已触发建议周度确认转移"
+        description=(
+            "maintain 无转移条件被触发 / warn 条件接近阈值 / suggest_transfer 条件已触发"
+            "建议周度确认转移 / suggest_entry 下降/退潮阶段内出现拐点前兆信号"
+            "（极端地量、缩量止跌、上涨家数反超、主线资金回流、关键位守住），"
+            "提示试探性介入时机（阶段本身不切换，非转移建议）"
+        )
     )
     rationale: str = Field(description="一句话结论，必须引用当日具体数值")
     triggered_condition: str | None = Field(
@@ -176,9 +182,13 @@ def _check_prompt(
         f"## 当日事实（{trade_date.isoformat()}）\n{_facts_text(facts)}\n\n"
         "## 判定规则\n"
         "1. maintain：所有转移条件均未被触发；\n"
-        "2. warn：至少一条条件接近阈值（数值进入阈值 80% 区间）或出现方向背离；\n"
-        "3. suggest_transfer：至少一条条件已触发，或当日结构明显与阶段定义矛盾；\n"
-        "4. rationale 必须引用当日具体数值；suggest_transfer 时给出建议的 phase/"
+        "2. suggest_entry：不构成转移，但当日出现拐点前兆信号——极端地量（成交额"
+        "显著低于近 5 日均值）、缩量止跌（跌不动）、上涨家数反超下跌家数、主线"
+        "板块资金明显回流、或关键支撑位缩量守住；仅在下降/退潮类阶段内输出，"
+        "表示「试探性介入时机前兆」，不是转移建议；\n"
+        "3. warn：至少一条条件接近阈值（数值进入阈值 80% 区间）或出现方向背离；\n"
+        "4. suggest_transfer：至少一条条件已触发，或当日结构明显与阶段定义矛盾；\n"
+        "5. rationale 必须引用当日具体数值；suggest_transfer 时给出建议的 phase/"
         "phase_label/new_transfer_conditions，其余场景保持空。\n"
     )
 

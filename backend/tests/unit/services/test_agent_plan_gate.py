@@ -133,6 +133,61 @@ class TestDerivePolicySnapshot:
         )
         assert snap.tier == "banned"
 
+    def test_aggressive_precursor_in_decline_phase(self) -> None:
+        """拐点前兆：下降/退潮阶段 + suggest_entry → aggressive（解除 restricted 压制）。"""
+        snap = derive_policy_snapshot(
+            down_count=1500,
+            volume_ratio=0.75,
+            turnover_change_pct=-8.0,
+            regime_phase="下降通道风险释放期",
+            daily_stance="suggest_entry",
+        )
+        assert snap.tier == "aggressive"
+        assert snap.daily_stance == "suggest_entry"
+
+    def test_aggressive_beats_restricted(self) -> None:
+        """同阶段下 suggest_entry 优先于 warn/suggest_transfer 的谨慎档。"""
+        snap = derive_policy_snapshot(
+            down_count=1000,
+            volume_ratio=None,
+            turnover_change_pct=None,
+            regime_phase="情绪退潮期",
+            daily_stance="suggest_entry",
+        )
+        assert snap.tier == "aggressive"
+
+    def test_banned_beats_aggressive(self) -> None:
+        """放量大杀日压倒一切：前兆信号当日撞上大杀日仍 banned。"""
+        snap = derive_policy_snapshot(
+            down_count=5108,
+            volume_ratio=1.3,
+            turnover_change_pct=None,
+            regime_phase="退潮期",
+            daily_stance="suggest_entry",
+        )
+        assert snap.tier == "banned"
+
+    def test_precursor_without_decline_phase_is_normal(self) -> None:
+        """非下降/退潮阶段的前兆信号不设限——normal 档本就允许正常建仓。"""
+        snap = derive_policy_snapshot(
+            down_count=1000,
+            volume_ratio=None,
+            turnover_change_pct=None,
+            regime_phase="修复反弹期",
+            daily_stance="suggest_entry",
+        )
+        assert snap.tier == "normal"
+
+    def test_decline_phase_without_precursor_stance_not_aggressive(self) -> None:
+        snap = derive_policy_snapshot(
+            down_count=1000,
+            volume_ratio=None,
+            turnover_change_pct=None,
+            regime_phase="下降趋势",
+            daily_stance="maintain",
+        )
+        assert snap.tier == "normal"
+
 
 @pytest.mark.unit
 class TestGatePlans:
@@ -195,6 +250,76 @@ class TestGatePlans:
         out = gate_plans(content, snap)
         assert out.rejected == {}
         assert out.content.plans[0].position_pct == 3.0
+
+    def test_aggressive_caps_position_at_trial_limit(self) -> None:
+        """拐点前兆：超 3% 截断至试探上限，不按 0.3 系数缩。"""
+        content = _content([_plan(position_pct=5.0)])
+        snap = MarketPolicySnapshot(tier="aggressive", reason="拐点前兆")
+        out = gate_plans(content, snap)
+        assert out.rejected == {}
+        assert out.scaled == {"300001": 3.0}
+        assert out.content.plans[0].position_pct == 3.0
+
+    def test_aggressive_keeps_small_position_untouched(self) -> None:
+        content = _content([_plan(position_pct=2.0)])
+        snap = MarketPolicySnapshot(tier="aggressive", reason="拐点前兆")
+        out = gate_plans(content, snap)
+        assert out.scaled == {}
+        assert out.content.plans[0].position_pct == 2.0
+
+    def test_aggressive_does_not_reject_low_confidence(self) -> None:
+        """解除压制核心：低置信 buy 不拒单（restricted 会拒），仅截断仓位。"""
+        content = _content(
+            [_plan(position_pct=8.0)],
+            selections=[PlanSelectionItem(stock_code="300001", reason="r", confidence=0.4)],
+        )
+        snap = MarketPolicySnapshot(tier="aggressive", reason="拐点前兆")
+        out = gate_plans(content, snap)
+        assert out.rejected == {}
+        assert out.content.plans[0].position_pct == 3.0
+
+    def test_aggressive_keeps_sells_untouched(self) -> None:
+        content = _content([_plan(position_pct=10.0), _plan(stock_code="600001", plan_type="sell", position_pct=100.0)])
+        snap = MarketPolicySnapshot(tier="aggressive", reason="拐点前兆")
+        out = gate_plans(content, snap)
+        assert out.rejected == {}
+        assert out.scaled == {"300001": 3.0}
+        assert out.content.plans[1].position_pct == 100.0
+
+
+@pytest.mark.unit
+class TestEntryPermissionNote:
+    """拐点前兆许可注入：suggest_entry + 下降/退潮阶段才给许可段。"""
+
+    def _plan_input(self, phase_label: str, stance: str | None) -> dict[str, Any]:
+        regime: dict[str, Any] = {"phase_label": phase_label}
+        if stance is not None:
+            regime["daily_check"] = {"stance": stance, "rationale": "地量 1.32 万亿缩量止跌"}
+        return {"market_regime": regime}
+
+    def test_note_injected_on_precursor_in_decline(self) -> None:
+        from app.services.trading.agent_plan_gate import entry_permission_note
+
+        note = entry_permission_note(self._plan_input("下降通道风险释放期", "suggest_entry"))
+        assert note is not None
+        assert "suggest_entry" in note
+        assert "3%" in note
+        assert "地量 1.32 万亿" in note
+
+    def test_no_note_on_warn(self) -> None:
+        from app.services.trading.agent_plan_gate import entry_permission_note
+
+        assert entry_permission_note(self._plan_input("下降趋势", "warn")) is None
+
+    def test_no_note_on_precursor_outside_decline(self) -> None:
+        from app.services.trading.agent_plan_gate import entry_permission_note
+
+        assert entry_permission_note(self._plan_input("修复反弹期", "suggest_entry")) is None
+
+    def test_no_note_on_missing_regime(self) -> None:
+        from app.services.trading.agent_plan_gate import entry_permission_note
+
+        assert entry_permission_note({}) is None
 
 
 @pytest.mark.unit

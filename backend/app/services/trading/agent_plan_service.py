@@ -153,7 +153,8 @@ async def _run_llm(
         f"- 若当日确实无可选标的、无开仓机会且无需持仓管理（如系统性风险、无符合\n"
         f"  纪律的买点），selections 与 plans 输出空数组，并必须在\n"
         f"  stand_aside_reason 给出简明的空仓观望原因；任一数组非空时该字段为 null。\n\n"
-        f"## 计划输入数据（JSON）\n"
+        + (agent_plan_gate.entry_permission_note(plan_input) or "")
+        + f"## 计划输入数据（JSON）\n"
         f"{json.dumps(plan_input, ensure_ascii=False, default=str)}"
     )
     if prompt_out is not None:
@@ -474,7 +475,8 @@ async def generate_daily_plan(
             gate_summary: dict[str, Any] = {}
             async with recorder.step(
                 "gate",
-                "PlanGate 策略门控（机械档位：banned 拒 buy / restricted 缩仓拒低置信）",
+                "PlanGate 策略门控（机械档位：banned 拒 buy / aggressive 试探限仓 /"
+                " restricted 缩仓拒低置信）",
                 payload_builder=lambda: gate_summary,
             ):
                 content, gate_summary = await agent_plan_gate.apply_plan_gate(
