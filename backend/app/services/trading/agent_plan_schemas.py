@@ -53,7 +53,7 @@ class PlanTradePlanItem(BaseModel):
 class RegimeCheckReview(BaseModel):
     """第一步 regime 复核结论（与 18:35 日度核对互证，不直接改 regime 状态）。"""
 
-    stance: Literal["maintain", "warn", "suggest_transfer"]
+    stance: Literal["maintain", "warn", "suggest_transfer", "suggest_entry"]
     rationale: str
 
 

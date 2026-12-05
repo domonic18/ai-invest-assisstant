@@ -79,6 +79,14 @@ class TestAnchorJudgement:
         anchor = {"type": "no_buy_plans_on", "params": {"date": "2026-10-15"}}
         assert _judge_anchor(anchor, [], {"2026-10-15": 1}) is False
 
+    def test_buy_plans_on_pass_when_min_met(self) -> None:
+        anchor = {"type": "buy_plans_on", "params": {"date": "2026-11-26", "min": 1}}
+        assert _judge_anchor(anchor, [], {"2026-11-26": 2}) is True
+
+    def test_buy_plans_on_fail_when_flat(self) -> None:
+        anchor = {"type": "buy_plans_on", "params": {"date": "2026-11-26", "min": 1}}
+        assert _judge_anchor(anchor, [], {"2026-11-25": 3}) is False
+
     def test_unknown_type_returns_none(self) -> None:
         assert _judge_anchor({"type": "future"}, [], {}) is None
 
@@ -169,6 +177,52 @@ class TestScorePlansPnl:
         out = await _score_plans(bt, public, (date(2026, 10, 12), date(2026, 10, 12)))
         assert out["items"][0]["actual"] == "no_bar"
         assert out["no_bar"] == 1
+
+
+@pytest.mark.unit
+class TestScoreAuditDims:
+    """regime_checks / plan_gate 留存维度：schema 清理后仍可审计 suggest_entry 与档位。"""
+
+    @pytest.mark.asyncio
+    async def test_regime_checks_by_day(self) -> None:
+        from app.services.backtest.scoring import _score_regime_checks
+
+        bt = AsyncMock()
+        result = MagicMock()
+        result.mappings.return_value = [
+            {
+                "trade_date": "2026-11-26",
+                "stance": "suggest_entry",
+                "rationale": "地量 1.32 万亿缩量止跌",
+            },
+            {"trade_date": "2026-11-25", "stance": "warn", "rationale": "缩量下行"},
+        ]
+        bt.execute = AsyncMock(return_value=result)
+        out = await _score_regime_checks(bt)
+        assert out["by_day"]["2026-11-26"]["stance"] == "suggest_entry"
+        assert out["by_day"]["2026-11-25"]["stance"] == "warn"
+
+    @pytest.mark.asyncio
+    async def test_plan_gate_items(self) -> None:
+        from datetime import date
+
+        from app.services.backtest.scoring import _score_plan_gate
+
+        bt = AsyncMock()
+        result = MagicMock()
+        result.mappings.return_value = [
+            {
+                "agent_key": "short-line",
+                "trade_date": date(2026, 11, 26),
+                "tier": "aggressive",
+                "rejected": '["300001"]',
+            },
+        ]
+        bt.execute = AsyncMock(return_value=result)
+        out = await _score_plan_gate(bt)
+        assert out["runs"] == 1
+        assert out["items"][0]["tier"] == "aggressive"
+        assert out["items"][0]["trade_date"] == "2026-11-26"
 
 
 @pytest.mark.unit
