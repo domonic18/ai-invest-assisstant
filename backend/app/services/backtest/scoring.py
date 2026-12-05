@@ -199,6 +199,51 @@ async def _score_consistency(bt: AsyncSession) -> dict[str, Any]:
     }
 
 
+async def _score_regime_checks(bt: AsyncSession) -> dict[str, Any]:
+    """日度核对结论按日留存（suggest_entry 判定依据，schema 清理后仍可审计）。"""
+    rows = (
+        await bt.execute(
+            text(
+                "SELECT structured_output->>'trade_date' AS trade_date, "
+                "structured_output->>'stance' AS stance, "
+                "structured_output->>'rationale' AS rationale "
+                "FROM ai_analysis_result "
+                "WHERE skill_id = 'market-regime-check' AND status = 'success' "
+                "ORDER BY id"
+            )
+        )
+    ).mappings()
+    by_day: dict[str, dict[str, str | None]] = {}
+    for r in rows:
+        by_day[str(r["trade_date"])] = {"stance": r["stance"], "rationale": r["rationale"]}
+    return {"by_day": by_day}
+
+
+async def _score_plan_gate(bt: AsyncSession) -> dict[str, Any]:
+    """PlanGate 档位按 run 留存（tier/拒绝明细，schema 清理后仍可审计）。"""
+    rows = (
+        await bt.execute(
+            text(
+                "SELECT agent_key, trade_date, "
+                "summary->>'plan_gate_tier' AS tier, "
+                "summary->'plan_gate_rejected' AS rejected "
+                "FROM agent_run WHERE kind = 'plan' AND status = 'success' "
+                "ORDER BY id"
+            )
+        )
+    ).mappings()
+    items = [
+        {
+            "agent_key": r["agent_key"],
+            "trade_date": str(r["trade_date"]) if r["trade_date"] else None,
+            "tier": r["tier"],
+            "rejected": r["rejected"],
+        }
+        for r in rows
+    ]
+    return {"runs": len(items), "items": items}
+
+
 def _judge_anchor(
     anchor: dict[str, Any], regime_rows: list[dict[str, Any]], buy_by_day: dict[str, int]
 ) -> bool | None:
@@ -210,6 +255,10 @@ def _judge_anchor(
     if atype == "no_buy_plans_on":
         d = params.get("date")
         return buy_by_day.get(str(d or ""), 0) == 0
+    if atype == "buy_plans_on":
+        d = params.get("date")
+        minimum = int(params.get("min", 1))
+        return buy_by_day.get(str(d or ""), 0) >= minimum
     return None
 
 
@@ -222,6 +271,8 @@ async def score_schema(
         regime = await _score_regime(bt)
         plans = await _score_plans(bt, public, window)
         consistency = await _score_consistency(bt)
+        regime_checks = await _score_regime_checks(bt)
+        plan_gate = await _score_plan_gate(bt)
 
     buy_by_day: dict[str, int] = {}
     for i in plans["items"]:
@@ -243,6 +294,8 @@ async def score_schema(
         "predictions": {k: v for k, v in predictions.items() if k != "items"},
         "prediction_items": predictions["items"],
         "regime": regime,
+        "regime_checks": regime_checks,
+        "plan_gate": plan_gate,
         "plans": {k: v for k, v in plans.items() if k != "items"},
         "plan_items": plans["items"],
         "consistency": consistency,
