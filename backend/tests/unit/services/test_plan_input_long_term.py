@@ -62,6 +62,11 @@ def _collect_patches(
         ),
         patch.object(agent_plan_input, "_long_term_pillars", pillars_mock),
         patch.object(agent_plan_input, "_price_anchors", anchors_mock),
+        patch.object(
+            agent_plan_input, "_pending_thesis_rows", AsyncMock(return_value=([], []))
+        ),
+        patch.object(agent_plan_input, "_regime_block", AsyncMock(return_value=None)),
+        patch.object(agent_plan_input, "_auction_recent", AsyncMock(return_value=None)),
     )
     return patches, pillars_mock, anchors_mock
 

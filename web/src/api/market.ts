@@ -7,9 +7,11 @@ import type {
   ApiLimitUpIntradayResponse,
   ApiLimitUpResponse,
   ApiMarketCollectRequest,
+  ApiMarketRegimeResponse,
   ApiMarketReviewResponse,
   ApiMarketReviewUpdateRequest,
   ApiMarketStatsResponse,
+  ApiPredictionLedgerResponse,
   ApiSectorOverviewResponse,
   ApiTradeDatesResponse,
   ApiWatchlistQuoteItem,
@@ -195,6 +197,33 @@ export async function collectMarketData(
     body,
   )
   return response.data.map(mapCollectTaskResult)
+}
+
+/** 市场阶段评估：当前 regime + 演化链 + 当日核对结论（复盘页可读）。 */
+export async function fetchMarketRegime(): Promise<ApiMarketRegimeResponse> {
+  const response = await apiClient.get<ApiMarketRegimeResponse>(
+    ENDPOINTS.market.regime,
+  )
+  return response.data
+}
+
+/** 预测台账：分页明细 + 分类型滚动命中率摘要。 */
+export async function fetchPredictionLedger(params?: {
+  limit?: number
+  offset?: number
+  status?: string
+}): Promise<ApiPredictionLedgerResponse> {
+  const response = await apiClient.get<ApiPredictionLedgerResponse>(
+    ENDPOINTS.market.predictions,
+    {
+      params: {
+        limit: params?.limit,
+        offset: params?.offset,
+        status: params?.status,
+      },
+    },
+  )
+  return response.data
 }
 
 export async function fetchGlobalIndices(): Promise<GlobalIndexQuote[]> {
