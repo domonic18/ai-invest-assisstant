@@ -172,6 +172,8 @@ export const queryKeys = {
     globalIndexKline: (indexCode: string, period: string) =>
       ['market', 'global-index-kline', indexCode, period] as const,
     fedWatch: ['market', 'fed-watch'] as const,
+    regime: ['market', 'regime'] as const,
+    predictions: (status?: string) => ['market', 'predictions', status] as const,
     sectorQuotes: (sectorType: string) =>
       ['market', 'sector-quotes', sectorType] as const,
   },

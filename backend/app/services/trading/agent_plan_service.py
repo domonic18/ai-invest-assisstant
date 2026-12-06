@@ -27,7 +27,12 @@ from app.core.locking import GENERATION_LOCK_TTL_SECONDS, redis_lock
 from app.models.paper_trade import TradingAgent
 from app.models.stock import StockBasic
 from app.repositories.review import ai_analysis_repository
-from app.services.trading import account_service, agent_plan_input, agent_plan_persist
+from app.services.trading import (
+    account_service,
+    agent_plan_gate,
+    agent_plan_input,
+    agent_plan_persist,
+)
 from app.services.trading.agent_plan_schemas import (
     AgentDailyPlanContent,
     PlanGenerateResult,
@@ -85,9 +90,38 @@ async def _load_cached(
     if row is None or not row.structured_output:
         return None
     structured = row.structured_output
-    if isinstance(structured, dict) and "stand_aside_reason" not in structured:
-        # 新增字段前的旧缓存快照：补键兼容（模型契约本身要求该键存在）
-        structured = {**structured, "stand_aside_reason": None}
+    if isinstance(structured, dict):
+        updates: dict[str, Any] = {}
+        if "stand_aside_reason" not in structured:
+            updates["stand_aside_reason"] = None
+        if "regime_check" not in structured:
+            # 三步契约上线前的旧快照：复核/主张字段补空值兼容
+            updates["regime_check"] = {
+                "stance": "maintain",
+                "rationale": "契约上线前生成的旧快照，无阶段复核记录",
+            }
+            updates.setdefault("thesis_reviews", [])
+            updates.setdefault("theses", [])
+        plans = structured.get("plans")
+        if isinstance(plans, list) and any(
+            isinstance(p, dict) and ("thesis_ref" not in p or "max_wait_days" not in p)
+            for p in plans
+        ):
+            updates.setdefault(
+                "plans",
+                [
+                    {
+                        **p,
+                        "thesis_ref": p.get("thesis_ref"),
+                        "max_wait_days": p.get("max_wait_days"),
+                    }
+                    if isinstance(p, dict)
+                    else p
+                    for p in plans
+                ],
+            )
+        if updates:
+            structured = {**structured, **updates}
     return AgentDailyPlanContent.model_validate(structured)
 
 
@@ -112,10 +146,15 @@ async def _run_llm(
         + "\n\n"
         f"## 计划任务\n"
         f"- 基准交易日 trade_date：{trade_date.isoformat()}（输出字段须原样带回）\n"
+        f"- 按三步流程生成：① 复核 market_regime 并在 regime_check 给出表态；\n"
+        f"  ② 对 pending_theses 中每条主张在 thesis_reviews 显式表态（延续/作废，\n"
+        f"  作废必须给理由），需新增主张时输出到 theses；③ 产出 selections 与\n"
+        f"  plans（默认继承：挂起主张名下仍有效的计划不重复输出）。\n"
         f"- 若当日确实无可选标的、无开仓机会且无需持仓管理（如系统性风险、无符合\n"
         f"  纪律的买点），selections 与 plans 输出空数组，并必须在\n"
         f"  stand_aside_reason 给出简明的空仓观望原因；任一数组非空时该字段为 null。\n\n"
-        f"## 计划输入数据（JSON）\n"
+        + (agent_plan_gate.entry_permission_note(plan_input) or "")
+        + f"## 计划输入数据（JSON）\n"
         f"{json.dumps(plan_input, ensure_ascii=False, default=str)}"
     )
     if prompt_out is not None:
@@ -242,6 +281,27 @@ def _buy_plan_price_violation(plan: PlanTradePlanItem, prev_close: float) -> str
     if float(plan.stop_loss) < float(low) * _STOP_FLOOR_RATIO:
         return f"止损 {plan.stop_loss} 深于区间下沿 {low} 的 {_STOP_FLOOR_RATIO:g} 倍"
     return None
+
+
+def _validate_thesis_refs(
+    content: AgentDailyPlanContent,
+    pending_theses: list[dict[str, Any]],
+) -> tuple[AgentDailyPlanContent, list[str]]:
+    """thesis_ref 归一校验（fail-soft，治幻觉引用）：不指向既有主张或新建草稿
+    的引用置 None——计划降级为纯日内（thesis 链路断开不影响执行），引用清单
+    随 validate 步骤留痕。既有主张引用为 thesis_id 字符串形式，草稿 ref 原样
+    保留（persist 侧映射成真实 id）。"""
+    valid_refs = {str(item.get("thesis_id")) for item in pending_theses} | {
+        t.ref for t in content.theses
+    }
+    unmatched: list[str] = []
+    plans: list[PlanTradePlanItem] = []
+    for plan in content.plans:
+        if plan.thesis_ref is not None and plan.thesis_ref not in valid_refs:
+            unmatched.append(plan.thesis_ref)
+            plan = plan.model_copy(update={"thesis_ref": None})
+        plans.append(plan)
+    return content.model_copy(update={"plans": plans}), unmatched
 
 
 async def generate_daily_plan(
@@ -374,15 +434,29 @@ async def generate_daily_plan(
                     prompt_out=prompt_holder,
                 )
                 output_holder["output"] = content.model_dump(mode="json")
+                from app.services.trading.agent_llm_snapshot import record_snapshot
+
+                await record_snapshot(
+                    session,
+                    trade_date=resolved,
+                    agent_key=agent.agent_key,
+                    scene=skill_id,
+                    model=llm_meta.get("model_name"),
+                    prompt=prompt_holder.get("prompt") or "",
+                    output=output_holder.get("output"),
+                    latency_ms=llm_meta.get("latency_ms"),
+                )
 
             dropped: list[str] = []
             price_violations: dict[str, str] = {}
+            unmatched_refs: list[str] = []
             async with recorder.step(
                 "validate",
-                "后置校验（幻觉/人工移出剔除 + 价格体检）",
+                "后置校验（幻觉/人工移出剔除 + 价格体检 + thesis_ref 归一）",
                 payload_builder=lambda: {
                     "dropped_codes": dropped,
                     "price_violations": price_violations,
+                    "unmatched_thesis_refs": unmatched_refs,
                     "selections": len(content.selections),
                     "plans": len(content.plans),
                 },
@@ -393,16 +467,36 @@ async def generate_daily_plan(
                 content, price_violations = _validate_prices(
                     content, plan_input.get("price_anchors") or {}
                 )
+                content, unmatched_refs = _validate_thesis_refs(
+                    content, plan_input.get("pending_theses") or []
+                )
                 dropped = dropped + sorted(price_violations)
 
+            gate_summary: dict[str, Any] = {}
+            async with recorder.step(
+                "gate",
+                "PlanGate 策略门控（机械档位：banned 拒 buy / aggressive 试探限仓 /"
+                " restricted 缩仓拒低置信）",
+                payload_builder=lambda: gate_summary,
+            ):
+                content, gate_summary = await agent_plan_gate.apply_plan_gate(
+                    session,
+                    agent_key=agent.agent_key,
+                    trade_date=resolved,
+                    content=content,
+                    plan_input=plan_input,
+                )
+
             cache_row_id: int | None = None
+            evolution_counts: dict[str, Any] = {}
             async with recorder.step(
                 "persist",
-                "落库（缓存行 + 选股/计划两表）",
+                "落库（缓存行 + 选股/计划两表 + thesis 链路）",
                 payload_builder=lambda: {
                     "cache_row_id": cache_row_id,
                     "selections": len(content.selections),
                     "plans": len(content.plans),
+                    "evolution": evolution_counts,
                 },
             ):
                 cache_row_id = await agent_plan_persist.persist_cache_row(
@@ -412,7 +506,7 @@ async def generate_daily_plan(
                     content=content,
                     meta=llm_meta,
                 )
-                await agent_plan_persist.persist_plan(
+                evolution_counts = await agent_plan_persist.persist_plan(
                     session,
                     agent_key=agent.agent_key,
                     trade_date=resolved,
@@ -435,9 +529,16 @@ async def generate_daily_plan(
                 "kb_used": bool(plan_input.get("methodology")),
                 "selections": len(content.selections),
                 "plans": len(content.plans),
+                "regime_stance": content.regime_check.stance,
+                "theses_new": len(content.theses),
+                "thesis_invalidated": sum(
+                    1 for r in content.thesis_reviews if r.action == "invalidate"
+                ),
                 "stand_aside_reason": (content.stand_aside_reason or "")[:100] or None,
                 "dropped_codes": dropped,
                 "price_violations": price_violations,
+                "plan_gate_tier": gate_summary.get("tier"),
+                "plan_gate_rejected": sorted(gate_summary.get("rejected") or {}),
                 "model": llm_meta.get("model_name"),
                 "latency_ms": llm_meta.get("latency_ms"),
             },

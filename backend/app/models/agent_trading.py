@@ -71,6 +71,11 @@ class AgentTradePlan(Base):
     状态机：active → triggered（已触发下单）→ executed（已成交）/ failed
     （委托未成交：撤单/拒单）/ expired（当日未触发）/ cancelled（人工取消）
     / invalid（首 tick 体检判定的结构性脱锚死单）。
+
+    跨日存续（方案 #11 §6.2/§13）：带 thesis_id 或 max_wait_days 的计划尾盘
+    未触发 → pending（等待触发），可跨日直至 valid_until；pending 仍可被
+    tick 触发。无 thesis_id 且无 max_wait_days 的计划视为日内计划，行为与
+    历史完全一致（尾盘 expired）。
     """
 
     __tablename__ = "agent_trade_plan"
@@ -83,6 +88,7 @@ class AgentTradePlan(Base):
             name="uq_agent_trade_plan_agent_date_code_type",
         ),
         Index("idx_agent_trade_plan_status", "status", "plan_date"),
+        Index("idx_agent_trade_plan_valid_until", "status", "valid_until"),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
@@ -105,8 +111,15 @@ class AgentTradePlan(Base):
     triggered_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
-    #: status='invalid' 时的死单原因（首 tick 计划体检判定的结构性脱锚）
+    #: 终态原因：status='invalid' 时为死单体检的结构性脱锚；pending 计划被
+    #: 预检/尾盘收口为 expired 时为跨日超期或关联主张失效的说明
     invalid_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    #: 意图挂载：所属 thesis（可空——无意图支撑的日内计划允许存在）
+    thesis_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    #: 跨日等待截止日（pending 计划超此日未触发 → expired）
+    valid_until: Mapped[date | None] = mapped_column(Date, nullable=True)
+    #: 最长等待交易日数（生成时与 valid_until 二选一或并用，服务层换算）
+    max_wait_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
     raw: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, nullable=False
@@ -177,6 +190,12 @@ class AgentMemory(Base):
     status='active' 条目由每日计划生成服务注入 prompt（条数上限截断）；
     停用 = archived（不物理删除，保留归因链路）；复盘沉淀条目按
     (source_result_id, title) 幂等。
+
+    双域扩展（方案 #11 §4.2）：domain 区分 trading_discipline（交易纪律，
+    现有 discipline/method/lesson 全部归属）与 market_insight（市场洞察，
+    大盘复盘沉淀，市场阶段失效可归档）；evidence_ref 关联预测/交易证据，
+    供进化报告统计「记忆有效性」。status='candidate' 为待转正候选
+    （周度整理评估后转正或丢弃，不参与每日注入）。
     """
 
     __tablename__ = "agent_memory"
@@ -185,6 +204,7 @@ class AgentMemory(Base):
             "agent_key", "source_result_id", "title", name="uq_agent_memory_agent_source_title"
         ),
         Index("idx_agent_memory_status", "status", "mem_type"),
+        Index("idx_agent_memory_domain", "agent_key", "domain", "status"),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
@@ -194,6 +214,14 @@ class AgentMemory(Base):
     body: Mapped[str] = mapped_column(Text, nullable=False)
     source: Mapped[str] = mapped_column(String(16), nullable=False)
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="active")
+    #: 记忆域：trading_discipline（默认，存量行由迁移回填）/ market_insight
+    domain: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="trading_discipline"
+    )
+    #: 关联证据引用（预测台账行 id / 复盘行 id 等），供记忆有效性统计
+    evidence_ref: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    #: status='archived' 时的停用原因（周度整理自动判定或人工填写，UI 展示）
+    archived_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     source_result_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, nullable=False

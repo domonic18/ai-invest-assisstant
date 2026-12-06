@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AI Invest Assistant — 交易 Agent · 计划（增强）</title>
+<style>
+:root {
+  --bg:#0c0e12; --bg-elevated:#111318; --bg-surface:#181a21; --bg-hover:#1c1f26;
+  --border:#23262d; --border-hover:#2e323c; --border-focus:#5e6ad2;
+  --text-primary:#f0f1f5; --text-secondary:#8a8f98; --text-tertiary:#5c616e;
+  --accent:#5e6ad2; --accent-hover:#6872e3; --accent-soft:rgba(94,106,210,.12);
+  --green:#2ea043; --green-soft:rgba(46,160,67,.12); --red:#f85149; --red-soft:rgba(248,81,73,.12);
+  --amber:#d29922; --amber-soft:rgba(210,153,34,.12); --blue:#58a6ff; --blue-soft:rgba(88,166,255,.12);
+  --font:'Inter',-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'PingFang SC','Microsoft YaHei',sans-serif;
+  --font-mono:'SF Mono','Fira Code','Consolas',monospace;
+  --radius-sm:6px; --radius-md:8px; --radius-lg:12px;
+  --sidebar-w:220px; --header-h:56px; --transition:200ms ease;
+}
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{font-family:var(--font);font-size:14px;color:var(--text-primary);background:var(--bg);line-height:1.5;-webkit-font-smoothing:antialiased}
+::-webkit-scrollbar{width:6px;height:6px}::-webkit-scrollbar-thumb{background:var(--border-hover);border-radius:3px}
+::selection{background:var(--accent-soft)}
+a{color:var(--accent);text-decoration:none}
+.app-layout{display:flex;height:100vh}
+.app-sidebar{width:var(--sidebar-w);background:var(--bg-elevated);border-right:1px solid var(--border);display:flex;flex-direction:column;flex-shrink:0;overflow-y:auto}
+.app-main{flex:1;display:flex;flex-direction:column;overflow:hidden}
+.app-header{height:var(--header-h);background:var(--bg-elevated);border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;padding:0 20px;flex-shrink:0}
+.app-content{flex:1;overflow-y:auto;padding:24px}
+.sidebar-brand{padding:16px;display:flex;align-items:center;gap:10px;border-bottom:1px solid var(--border)}
+.sidebar-logo{width:34px;height:34px;background:var(--accent);border-radius:var(--radius-md);display:flex;align-items:center;justify-content:center;font-weight:700;font-size:15px;color:#fff}
+.sidebar-brand-text{font-size:16px;font-weight:700}
+.sidebar-version{font-size:10px;color:var(--text-tertiary);margin-left:auto}
+.sidebar-nav{padding:8px;flex:1}
+.sidebar-section-title{font-size:10px;color:var(--text-tertiary);text-transform:uppercase;letter-spacing:.08em;padding:12px 10px 6px;font-weight:600}
+.sidebar-item{display:flex;align-items:center;gap:10px;padding:7px 10px;border-radius:var(--radius-sm);font-size:13px;color:var(--text-secondary)}
+.sidebar-item:hover{background:var(--bg-hover);color:var(--text-primary)}
+.sidebar-item.active{background:var(--accent-soft);color:var(--accent)}
+.sidebar-item-icon{opacity:.5;width:16px;font-size:12px;text-align:center}
+.sidebar-item.active .sidebar-item-icon{opacity:1}
+.sidebar-footer{padding:12px 16px;border-top:1px solid var(--border);display:flex;align-items:center;gap:10px}
+.sidebar-avatar{width:30px;height:30px;border-radius:50%;background:var(--accent);display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:600;color:#fff}
+.header-search{width:260px;padding:7px 12px;background:var(--bg-surface);border:1px solid var(--border);border-radius:var(--radius-sm);font-size:13px;color:var(--text-primary);outline:none}
+.header-search:focus{border-color:var(--border-focus)}
+.header-actions{display:flex;align-items:center;gap:8px}
+.header-btn{width:34px;height:34px;border-radius:var(--radius-sm);background:transparent;border:none;color:var(--text-secondary);cursor:pointer;font-size:15px}
+.card{background:var(--bg-elevated);border:1px solid var(--border);border-radius:var(--radius-lg)}
+.card-header{padding:14px 20px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between}
+.card-title{font-size:14px;font-weight:600}
+.card-body{padding:20px}
+.btn{display:inline-flex;align-items:center;gap:6px;padding:7px 14px;border-radius:var(--radius-sm);font-size:13px;font-weight:500;border:1px solid transparent;cursor:pointer}
+.btn-primary{background:var(--accent);color:#fff}
+.btn-secondary{background:var(--bg-surface);color:var(--text-secondary);border-color:var(--border)}
+.tag{display:inline-flex;align-items:center;padding:2px 8px;border-radius:4px;font-size:11px;font-weight:500}
+.tag-green{background:var(--green-soft);color:var(--green)}
+.tag-red{background:var(--red-soft);color:var(--red)}
+.tag-amber{background:var(--amber-soft);color:var(--amber)}
+.tag-blue{background:var(--blue-soft);color:var(--blue)}
+.tag-purple{background:var(--accent-soft);color:var(--accent)}
+.page-title{font-size:20px;font-weight:600;letter-spacing:-.01em;display:flex;align-items:baseline;gap:12px;margin-bottom:16px}
+.text-muted{color:var(--text-secondary)}.text-tertiary{color:var(--text-tertiary)}
+.mb-6{margin-bottom:24px}.mb-4{margin-bottom:14px}
+.text-mono{font-family:var(--font-mono)}
+
+/* ===== 页面专属（贴合现有 PlanPanel） ===== */
+.agent-strip{display:flex;align-items:center;gap:18px;background:var(--bg-elevated);border:1px solid var(--border);border-radius:var(--radius-md);padding:10px 18px;margin-bottom:16px;font-size:12.5px;color:var(--text-secondary);flex-wrap:wrap}
+.agent-strip b{color:var(--text-primary)}
+.page-tabs{display:flex;gap:4px;border-bottom:1px solid var(--border);margin-bottom:20px;flex-wrap:wrap}
+.page-tab{padding:10px 16px;font-size:13px;font-weight:500;color:var(--text-secondary);border-bottom:2px solid transparent;cursor:pointer}
+.page-tab:hover{color:var(--text-primary)}
+.page-tab.active{color:var(--accent);border-bottom-color:var(--accent)}
+
+/* 日期轴（MarkedDatePicker 风格简化示意） */
+.date-axis{display:flex;gap:6px;align-items:center;margin-bottom:18px;flex-wrap:wrap}
+.date-cell{width:76px;padding:8px 6px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg-surface);text-align:center;cursor:pointer;position:relative}
+.date-cell .d{font-family:var(--font-mono);font-size:12px;color:var(--text-secondary)}
+.date-cell .w{font-size:10px;color:var(--text-tertiary)}
+.date-cell.has::after{content:'';position:absolute;top:5px;right:5px;width:6px;height:6px;border-radius:50%;background:var(--accent)}
+.date-cell.sel{border-color:var(--accent);background:var(--accent-soft)}
+.date-cell.sel .d{color:var(--text-primary)}
+.axis-hint{font-size:11.5px;color:var(--text-tertiary)}
+
+/* 状态图例 */
+.legend{display:flex;gap:14px;flex-wrap:wrap;font-size:11.5px;color:var(--text-secondary);margin-bottom:16px}
+.legend i{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:5px;vertical-align:middle}
+.legend .new b{color:var(--amber)}
+
+/* 计划卡（贴合现有 PlanRow 结构） */
+.plan-card{border:1px solid var(--border);border-radius:var(--radius-md);background:var(--bg);padding:12px 14px;margin-bottom:12px}
+.plan-card.waiting{border-left:3px solid var(--amber)}
+.plan-card.expired{border-left:3px solid var(--border-hover);opacity:.75}
+.plan-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.stock-btn{background:none;border:none;color:var(--text-primary);cursor:pointer;text-align:left;padding:0}
+.stock-btn .n{font-size:13px;font-weight:600;display:block;line-height:1.3}
+.stock-btn .c{font-size:11px;color:var(--text-tertiary);font-family:var(--font-mono)}
+.plan-head .status{margin-left:auto}
+.wait-info{display:flex;gap:14px;flex-wrap:wrap;margin-top:8px;padding:8px 10px;background:var(--amber-soft);border-radius:var(--radius-sm);font-size:12px;color:var(--text-secondary)}
+.wait-info b{color:var(--text-primary);font-weight:600}
+.plan-metrics{margin-top:8px;display:flex;gap:16px;flex-wrap:wrap;font-size:11.5px;color:var(--text-tertiary);font-family:var(--font-mono)}
+.plan-basis{margin-top:6px;font-size:12px;color:var(--text-secondary);line-height:1.6}
+.expire-reason{margin-top:8px;padding:8px 10px;background:var(--bg-surface);border-radius:var(--radius-sm);font-size:12px;color:var(--text-tertiary);line-height:1.6}
+.amend-line{margin-top:8px;font-size:11px;color:var(--text-tertiary);border-top:1px dashed var(--border);padding-top:8px}
+.footnote{font-size:11.5px;color:var(--text-tertiary);line-height:1.7;margin-top:16px;border-top:1px solid var(--border);padding-top:12px}
+</style>
+</head>
+<body>
+<div class="app-layout">
+
+  <aside class="app-sidebar">
+    <div class="sidebar-brand">
+      <div class="sidebar-logo">A</div>
+      <div class="sidebar-brand-text">AI Invest</div>
+      <div class="sidebar-version">v0.9</div>
+    </div>
+    <nav class="sidebar-nav">
+      <a class="sidebar-item" href="workbench.html"><span class="sidebar-item-icon">◈</span><span>工作台</span></a>
+      <a class="sidebar-item" href="#"><span class="sidebar-item-icon">★</span><span>我的自选</span></a>
+      <div class="sidebar-section-title">检测</div>
+      <a class="sidebar-item" href="macro-monitor.html"><span class="sidebar-item-icon">◈</span><span>宏观指数</span></a>
+      <a class="sidebar-item" href="capital-flow.html"><span class="sidebar-item-icon">◈</span><span>资金流向</span></a>
+      <a class="sidebar-item" href="auction-review.html"><span class="sidebar-item-icon">◈</span><span>集合竞价</span></a>
+      <a class="sidebar-item" href="sector-anomaly.html"><span class="sidebar-item-icon">◈</span><span>异动检测</span></a>
+      <a class="sidebar-item" href="news.html"><span class="sidebar-item-icon">◈</span><span>资讯中心</span></a>
+      <div class="sidebar-section-title">分析</div>
+      <a class="sidebar-item" href="dashboard.html"><span class="sidebar-item-icon">◈</span><span>每日复盘</span></a>
+      <a class="sidebar-item" href="chain-analysis.html"><span class="sidebar-item-icon">◈</span><span>产业图谱</span></a>
+      <div class="sidebar-section-title">智能体 ★</div>
+      <a class="sidebar-item active" href="plan-enhanced.html"><span class="sidebar-item-icon">◈</span><span>交易 Agent (short-line)</span></a>
+      <div class="sidebar-section-title">系统</div>
+      <a class="sidebar-item" href="settings.html"><span class="sidebar-item-icon">◈</span><span>个人设置</span></a>
+      <a class="sidebar-item" href="skill-square.html"><span class="sidebar-item-icon">◈</span><span>技能广场</span></a>
+      <a class="sidebar-item" href="admin.html"><span class="sidebar-item-icon">◈</span><span>后台管理</span></a>
+    </nav>
+    <div class="sidebar-footer">
+      <div class="sidebar-avatar">W</div>
+      <div style="font-size:12px;color:var(--text-secondary)"><span style="color:var(--text-primary);font-weight:500">deadwalk</span> · 管理员</div>
+    </div>
+  </aside>
+
+  <div class="app-main">
+    <header class="app-header">
+      <div style="display:flex;gap:8px;align-items:center">
+        <input class="header-search" placeholder="搜索股票代码或名称…">
+        <button class="btn btn-primary" style="padding:7px 12px">搜索</button>
+      </div>
+      <div class="header-actions">
+        <button class="header-btn">🔔</button>
+        <button class="header-btn">?</button>
+        <span class="text-muted" style="font-size:13px">2026-12-02 盘后</span>
+      </div>
+    </header>
+
+    <main class="app-content">
+      <h1 class="page-title">交易 Agent · short-line
+        <span class="text-tertiary" style="font-size:12px;font-weight:400">/trading-agent/short-line · admin-only</span>
+      </h1>
+
+      <div class="agent-strip mb-4">
+        <span>状态 <b>运行中</b> <span class="tag tag-green" style="margin-left:2px">总闸 ON</span></span>
+        <span>模型 <b>anthropic/kimi-for-coding</b></span>
+        <span>净值 <b class="text-mono">198,441.43</b></span>
+        <span>持仓 <b>空仓</b> · 等待中计划 <b style="color:var(--amber)">2</b></span>
+        <span style="margin-left:auto;font-size:12px"><a href="daily-review-enhanced.html">今日复盘：市场阶段 维持（预警）→</a></span>
+      </div>
+
+      <div class="page-tabs">
+        <div class="page-tab">对话</div>
+        <div class="page-tab">选股</div>
+        <div class="page-tab active">计划</div>
+        <div class="page-tab">执行</div>
+        <div class="page-tab">复盘</div>
+        <div class="page-tab">记忆</div>
+        <div class="page-tab">运行监控 ★</div>
+        <div class="page-tab">技能</div>
+        <div class="page-tab">配置</div>
+      </div>
+
+      <!-- 日期轴（现有 MarkedDatePicker 语义扩展：制定 → 等待 → 执行） -->
+      <div class="date-axis">
+        <div class="date-cell has"><div class="d">11-27</div><div class="w">周五</div></div>
+        <div class="date-cell has"><div class="d">11-28</div><div class="w">周一</div></div>
+        <div class="date-cell has sel"><div class="d">11-30</div><div class="w">周一 · 制定</div></div>
+        <div class="date-cell has"><div class="d">12-01</div><div class="w">周二 · 等待</div></div>
+        <div class="date-cell has"><div class="d">12-02</div><div class="w">周三 · 等待</div></div>
+        <div class="date-cell"><div class="d">12-03</div><div class="w">周四</div></div>
+        <div class="date-cell"><div class="d">12-04</div><div class="w">周五</div></div>
+        <span class="axis-hint">选中 11-30：显示该日制定的计划（含其后仍在等待执行的）· 圆点 = 有计划</span>
+      </div>
+
+      <!-- 状态图例（现有七状态 + 新增等待中） -->
+      <div class="legend">
+        <span><i style="background:var(--accent)"></i>待触发（当日）</span>
+        <span class="new"><i style="background:var(--amber)"></i><b>等待中（跨日）★</b></span>
+        <span><i style="background:#e3b341"></i>已触发</span>
+        <span><i style="background:var(--green)"></i>已成交</span>
+        <span><i style="background:var(--border-hover)"></i>已失效</span>
+        <span><i style="background:var(--red)"></i>计划失效</span>
+        <span><i style="background:var(--text-tertiary)"></i>已取消</span>
+      </div>
+
+      <!-- 计划卡 1：等待中 -->
+      <div class="plan-card waiting">
+        <div class="plan-head">
+          <span class="tag tag-red">买入</span>
+          <span class="tag tag-amber">建仓</span>
+          <button class="stock-btn"><span class="n">华海诚科</span><span class="c">688xxx</span></button>
+          <span class="tag tag-amber status">等待中 · 第 2/3 日</span>
+          <span class="text-tertiary" style="font-size:11px;cursor:pointer">✕ 取消</span>
+        </div>
+        <div class="wait-info">
+          <span>等待条件：<b>回踩 M5 均线（买点区间 68.2 ~ 69.5）</b></span>
+          <span>现价距买点上沿 <b class="text-mono">-1.8%</b></span>
+          <span>11-30 制定 · 已连续等待 2 日</span>
+        </div>
+        <div class="plan-metrics">
+          <span>止损 64.10</span><span>仓位 20%</span><span>v2</span>
+        </div>
+        <div class="plan-basis">依据：市场阶段处于「政策驱动放量反弹期」，半导体主线资金与涨停建制完整（11-30 主力 +62.81 亿），等待回踩 M5 的低吸位置，不追高。</div>
+        <div class="amend-line">校准历史：12-01 10:20 v2 — 买点下沿随 M5 上移 67.8 → 68.2（校准窗口内，不跨日修正条件）</div>
+      </div>
+
+      <!-- 计划卡 2：等待中 -->
+      <div class="plan-card waiting">
+        <div class="plan-head">
+          <span class="tag tag-red">买入</span>
+          <span class="tag tag-amber">建仓</span>
+          <button class="stock-btn"><span class="n">某先进封装</span><span class="c">300xxx</span></button>
+          <span class="tag tag-amber status">等待中 · 第 1/2 日</span>
+          <span class="text-tertiary" style="font-size:11px;cursor:pointer">✕ 取消</span>
+        </div>
+        <div class="wait-info">
+          <span>等待条件：<b>放量突破前高 42.80</b></span>
+          <span>现价距突破位 <b class="text-mono">+2.4%</b></span>
+          <span>12-01 制定</span>
+        </div>
+        <div class="plan-metrics">
+          <span>止损 39.50</span><span>仓位 10%</span>
+        </div>
+        <div class="plan-basis">依据：同属半导体 thesis 主线（板块建制），突破前高确认后跟随，量能不足 1.5 倍不视为有效突破。</div>
+      </div>
+
+      <!-- 计划卡 3：已失效（展示失效原因） -->
+      <div class="plan-card expired">
+        <div class="plan-head">
+          <span class="tag tag-red">买入</span>
+          <span class="tag tag-amber">建仓</span>
+          <button class="stock-btn"><span class="n">某消费电子</span><span class="c">002yyy</span></button>
+          <span class="tag status" style="background:var(--bg-surface);color:var(--text-tertiary)">已失效 · 12-01</span>
+        </div>
+        <div class="expire-reason">
+          失效原因（Agent 判定，自动记录）：<b style="color:var(--text-secondary)">标的当日放量跌破 M10，等待条件（回踩 M5 企稳）已结构性失效</b>。
+          当初依据：消费电子板块轮动补涨预期（11-29 制定，等待 2/3 日）。
+        </div>
+      </div>
+
+      <div class="footnote">
+        机制说明（UI 不变，仅新增「等待中」状态与失效原因）：
+        ① 计划可声明等待窗口（如「等待回踩 M5，最多 3 个交易日」），当日未触发且条件未失效 → 自动转为「等待中」跨日继续执行，
+        不再每日从零重建（修复 11-30 计划 12-01 被刷掉的问题）；
+        ② 每日尾盘自动检查等待条件：失效或超期 → 自动置为「已失效」并记录原因；
+        ③ 计划生成时默认延续仍在等待中的计划，作废必须给出原因（如上卡 3）。
+        计划为机械条件与结构化判断产物，不构成投资建议。
+      </div>
+    </main>
+  </div>
+</div>
+</body>
+</html>

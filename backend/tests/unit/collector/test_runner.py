@@ -440,6 +440,16 @@ class TestTradeDayPrecheck:
         mock_factory.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_force_exempts_without_db(self) -> None:
+        """force=True = 手动强制通道（周度重判非周期末补跑），豁免交易日预检。"""
+        with patch("collector.runtime.runner.AsyncSessionLocal") as mock_factory:
+            result = await _precheck_trade_day(
+                {}, {"force": True}, self._SPEC, "market-weekly-review"
+            )
+        assert result is None
+        mock_factory.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_explicit_backfill_range_exempts(self) -> None:
         result, _ = await self._run_precheck(
             True,
