@@ -163,6 +163,41 @@ export function WatchlistStockList({
     },
   })
 
+  const contextMenu = (item: WatchlistItem): MenuProps => {
+    const moveTargets = groups.filter((g) => g.id !== item.groupId)
+    const items: MenuProps['items'] = []
+    if (moveTargets.length > 0) {
+      items.push({
+        key: 'move',
+        label: '移动到',
+        children: moveTargets.map((g) => ({ key: `move:${g.id}`, label: g.name })),
+      })
+    }
+    items.push({ key: 'delete', label: '删除', danger: true })
+
+    return {
+      items,
+      onClick: ({ key, domEvent }) => {
+        domEvent.preventDefault()
+        if (key === 'delete') {
+          removeItem.mutate(item.id, {
+            onSuccess: () => message.success('已删除'),
+            onError: (err) => message.error(apiErrorMessage(err, '删除失败')),
+          })
+          return
+        }
+        if (!key.startsWith('move:')) return
+        moveItem.mutate(
+          { itemId: item.id, groupId: Number(key.slice('move:'.length)) },
+          {
+            onSuccess: () => message.success('已移动'),
+            onError: (err) => message.error(apiErrorMessage(err, '移动失败')),
+          },
+        )
+      },
+    }
+  }
+
   const quoteFieldLabel =
     sort && sort.field !== 'name' ? SORT_FIELD_LABELS[sort.field] : SORT_FIELD_LABELS.changePct
 
@@ -220,20 +255,20 @@ export function WatchlistStockList({
             const quote = quotesByCode.get(item.code)
             const selected = !managing && item.code === selectedCode
             return (
-              <div
-                key={item.id}
-                role="option"
-                aria-selected={selected}
-                data-code={item.code}
-                onClick={() => {
-                  if (!managing) onSelect(item.code)
-                }}
-                className={`flex items-center gap-2 px-3 py-2 border-b border-gray-800/60 ${
-                  managing
-                    ? 'cursor-default'
-                    : `cursor-pointer ${selected ? 'bg-[#1c1f26]' : 'hover:bg-[#15181e]'}`
-                }`}
-              >
+              <Dropdown menu={contextMenu(item)} trigger={['contextMenu']} key={item.id}>
+                <div
+                  role="option"
+                  aria-selected={selected}
+                  data-code={item.code}
+                  onClick={() => {
+                    if (!managing) onSelect(item.code)
+                  }}
+                  className={`flex items-center gap-2 px-3 py-2 border-b border-gray-800/60 ${
+                    managing
+                      ? 'cursor-default'
+                      : `cursor-pointer ${selected ? 'bg-[#1c1f26]' : 'hover:bg-[#15181e]'}`
+                  }`}
+                >
                 {managing && (
                   <span className="shrink-0 flex items-center" onClick={(e) => e.stopPropagation()}>
                     <Popconfirm
@@ -285,7 +320,8 @@ export function WatchlistStockList({
                     </Dropdown>
                   </span>
                 )}
-              </div>
+                </div>
+              </Dropdown>
             )
           })
         )}
