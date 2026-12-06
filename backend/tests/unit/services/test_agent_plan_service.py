@@ -964,7 +964,7 @@ class TestPriceAnchors:
         stored = upsert_mock.await_args.args[1]
         assert len(stored) == 250
         assert stored[-1]["trade_date"] == date.fromordinal(base.toordinal() + 299)
-        assert len(anchor_rows) == 6
+        assert len(anchor_rows) == 20
         assert anchor_rows[-1]["close"] == 10.0 + 299
 
     @pytest.mark.asyncio
