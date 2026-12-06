@@ -101,7 +101,7 @@ async def fetch_kline(
 分层：`路由 (api/) → 服务 (services/) → 仓储 (repositories/) → 模型 (models/)`
 
 - **services 与 repositories 按业务子域组织**：`services/` 与 `repositories/` 根目录不存放平文件，
-  新服务/仓储一律放入对应子域包（admin/ assistant/ chain/ collector/ common/ market/ reports/ review/ user/）；
+  新服务/仓储一律放入对应子域包（admin/ assistant/ backtest/ chain/ collector/ common/ kb/ market/ news/ quota/ reports/ review/ skill/ social/ trading/ user/ workbench/）；
   services 顶层禁止导入 `app.agent.tools` / `app.agent.skills` / `app.agent.runtime`
   （它们反向依赖 services，顶层导入会成环，需在函数内延迟导入）；
   `app.agent.core`（Prompt 加载/渲染等纯配置叶子）可顶层导入

@@ -18,6 +18,7 @@ EXPECTED_SKILLS = {
     "kline-smart-drawing",
     "limit-up-review",
     "market-daily-review",
+    "market-weekly-review",
     "news-score",
     "news-storyline",
     "news-topic",

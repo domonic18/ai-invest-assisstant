@@ -326,3 +326,56 @@ class CollectTaskResult(CamelModel):
     items_collected: int
     errors: list[str] = []
     message: str | None = None
+
+
+class RegimeDailyCheck(CamelModel):
+    """日度增量核对结论（18:35 复盘进化内环第三步，只预警不转移）。"""
+
+    trade_date: date | None = None
+    stance: str | None = None
+    rationale: str | None = None
+    triggered_condition: str | None = None
+
+
+class RegimeItem(CamelModel):
+    """市场阶段行（当前/演化链通用，duration_days 锚定查询基准日）。"""
+
+    id: int
+    phase: str
+    phase_label: str
+    started_at: date
+    status: str
+    confidence: float | None = None
+    evidence: dict[str, object] | None = None
+    transfer_conditions: dict[str, object] | None = None
+    duration_days: int = 0
+
+
+class MarketRegimeResponse(CamelModel):
+    """市场阶段评估（复盘页「市场阶段评估」板块数据源）。"""
+
+    anchor_date: date | None = None
+    current: RegimeItem | None = None
+    history: list[RegimeItem] = []
+    daily_check: RegimeDailyCheck | None = None
+
+
+class PredictionLedgerItem(CamelModel):
+    """预测台账行（T 日登记 → verify_date 规则结算）。"""
+
+    id: int
+    trade_date: date
+    category: str
+    prediction: str
+    verify_date: date
+    status: str
+    verdict: str | None = None
+    actual_outcome: str | None = None
+
+
+class PredictionLedgerResponse(CamelModel):
+    """预测台账分页 + 分类型滚动命中率摘要。"""
+
+    items: list[PredictionLedgerItem] = []
+    total: int = 0
+    hit_rate_summary: dict[str, dict[str, int]] = {}

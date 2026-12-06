@@ -11,7 +11,7 @@ from typing import Any
 import structlog
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.clock import today_cn
+from app.core.clock import get_as_of_date, today_cn
 from app.core.exceptions import BadRequestError
 from app.repositories.market import market_stats_repository, trade_calendar_repository
 from app.repositories.market.kline_repository import (
@@ -43,7 +43,14 @@ async def resolve_latest_trade_date(session: AsyncSession) -> date:
     盘中日 K 未出时，若当日已有涨跌统计（采集器盘中写入）则取当日；
     否则回退到最近一根指数日 K 的日期。避免被涨停池等
     可能被非交易日污染表的 max(trade_date) 带偏。
+
+    回放子树（as-of 已设置）：K 线表已回填至真实当下，max 会读到「未来」，
+    截断到不晚于截至日的最近一根。
     """
+    if (as_of := get_as_of_date()) is not None:
+        return (
+            await fetch_max_daily_date_on_or_before(session, _INDEX_BENCHMARK, as_of)
+        ) or as_of
     today = today_cn()
     kline_max = await fetch_max_daily_date(session, _INDEX_BENCHMARK)
     if kline_max is None:
@@ -98,6 +105,21 @@ async def next_trading_day(session: AsyncSession, day: date) -> date | None:
     """day 之后最近的下一个交易日（按 DB 日历行权威）；无覆盖返回 None。"""
     row = await trade_calendar_repository.get_next_trading_day(session, day)
     return row.calendar_date if row is not None else None
+
+
+async def advance_trading_days(session: AsyncSession, start: date, days: int) -> date | None:
+    """自 start 推进 days 个交易日（max_wait_days → valid_until 的统一换算口径）。
+
+    日历缺口（start 之后无日历覆盖）按自然日兜底——宁可早收口，不无限等待。
+    与预测台账 ``_resolve_verify_date`` 的推进口径一致（该处兜底为自然日 ×2）。
+    """
+    cursor = start
+    for _ in range(max(days, 0)):
+        nxt = await next_trading_day(session, cursor)
+        if nxt is None:
+            return start + timedelta(days=days)
+        cursor = nxt
+    return cursor
 
 
 async def regenerate_from_sina(session: AsyncSession, years: list[int] | None = None) -> int:

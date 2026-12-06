@@ -133,6 +133,8 @@ export const ENDPOINTS = {
     sectors: `${API_BASE}/market/sectors`,
     aiReview: `${API_BASE}/market/ai-review`,
     aiReviewDates: `${API_BASE}/market/ai-review/dates`,
+    regime: `${API_BASE}/market/regime`,
+    predictions: `${API_BASE}/market/predictions`,
     globalIndices: `${API_BASE}/market/global-indices`,
     globalIndexHistory: `${API_BASE}/market/global-index-history`,
     globalIndexKline: `${API_BASE}/market/global-indices/kline`,
@@ -384,5 +386,12 @@ export const ENDPOINTS = {
       `${API_BASE}/admin/paper-trade/accounts/${id}/enabled`,
     agentRuns: `${API_BASE}/admin/agent-runs`,
     agentRun: (id: number | string) => `${API_BASE}/admin/agent-runs/${id}`,
+    backtestExperiments: `${API_BASE}/admin/backtest/experiments`,
+    backtestExperiment: (id: number | string) =>
+      `${API_BASE}/admin/backtest/experiments/${id}`,
+    backtestBenchmarks: `${API_BASE}/admin/backtest/benchmarks`,
+    backtestAnalyze: (id: number | string) =>
+      `${API_BASE}/admin/backtest/experiments/${id}/analyze`,
+    backtestKline: `${API_BASE}/admin/backtest/kline`,
   },
 } as const

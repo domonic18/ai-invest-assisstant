@@ -58,6 +58,15 @@ BUILTIN_SKILLS: tuple[SkillDescriptor, ...] = (
         task_spec_names=("market-daily-review",),
     ),
     SkillDescriptor(
+        skill_id="market-weekly-review",
+        label="大盘周度行情复盘（regime 重判）",
+        kind="executable",
+        skill_md=True,
+        scenario="market",
+        executor="app.services.review.market_weekly_review_generator",
+        task_spec_names=("market-weekly-review",),
+    ),
+    SkillDescriptor(
         skill_id="limit-up-review",
         label="涨停归因",
         kind="executable",
