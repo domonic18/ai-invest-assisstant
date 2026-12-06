@@ -5,9 +5,8 @@
 共享连接池，避免每次加锁新建 client。
 """
 
-from collections.abc import AsyncGenerator, Iterator
-from contextlib import asynccontextmanager, contextmanager
-from contextvars import ContextVar
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 
 import structlog
 from redis.exceptions import LockNotOwnedError
@@ -20,25 +19,6 @@ DEFAULT_LOCK_TTL_SECONDS = 300
 # LLM 生成类任务（复盘归因/个股分析）实际耗时可达 10 分钟以上，
 # 锁 TTL 必须覆盖最坏运行时长，否则互斥保护中途失效、并发实例可重复生成。
 GENERATION_LOCK_TTL_SECONDS = 1800
-
-# 锁命名空间（contextvars 按任务隔离）：回放实验并发生成同日期复盘时，
-# 生产锁 key 会伪互斥（各实验写各自 schema，本不该抢锁）——runner 在实验
-# 子树内设置命名空间，锁 key 加前缀隔离；生产路径不设置，key 原样不变。
-_lock_ns: ContextVar[str] = ContextVar("lock_namespace", default="")
-
-
-@contextmanager
-def lock_namespace(ns: str) -> Iterator[None]:
-    token = _lock_ns.set(ns)
-    try:
-        yield
-    finally:
-        _lock_ns.reset(token)
-
-
-def _namespaced(key: str) -> str:
-    ns = _lock_ns.get()
-    return f"{ns}:{key}" if ns else key
 
 
 @asynccontextmanager
@@ -60,7 +40,7 @@ async def redis_lock(
         是否成功获取到锁。
     """
     client = get_redis()
-    lock = client.lock(f"lock:{_namespaced(key)}", timeout=ttl, thread_local=False)
+    lock = client.lock(f"lock:{key}", timeout=ttl, thread_local=False)
     acquired = await lock.acquire(blocking=blocking, blocking_timeout=blocking_timeout)
     try:
         yield acquired

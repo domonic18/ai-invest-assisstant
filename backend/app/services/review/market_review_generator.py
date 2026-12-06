@@ -153,33 +153,6 @@ async def list_review_trade_dates(session: AsyncSession) -> list[date]:
     )
 
 
-async def _run_evolution_loop(
-    session: AsyncSession, trade_date: date, contents: dict[str, str]
-) -> None:
-    """复盘落库后的进化内环：预测回溯结算 + 当日预测登记 + 洞察候选沉淀。
-
-    fail-soft：内环任何失败只告警，绝不影响复盘主链路（方案 §13）。
-    """
-    from app.services.trading.prediction_ledger import run_daily_loop
-
-    try:
-        result = await run_daily_loop(session, trade_date=trade_date, contents=contents)
-        logger.info(
-            "market_review_evolution_loop_done",
-            trade_date=trade_date.isoformat(),
-            settle=result.get("settle"),
-            register=result.get("register"),
-            settle_error=result.get("settle_error"),
-            register_error=result.get("register_error"),
-        )
-    except Exception as exc:  # noqa: BLE001
-        logger.warning(
-            "market_review_evolution_loop_failed",
-            trade_date=trade_date.isoformat(),
-            error=f"{type(exc).__name__}: {exc}",
-        )
-
-
 async def persist_market_review_result(
     session: AsyncSession,
     *,
@@ -214,7 +187,6 @@ async def persist_market_review_result(
         trade_date,
         latency_ms,
     )
-    await _run_evolution_loop(session, trade_date, contents)
     return build_response(
         trade_date=trade_date,
         contents=filtered,
@@ -314,8 +286,6 @@ async def generate_market_review(
         await _persist(
             session, current_hash, model_name, contents, resolved_date, latency_ms
         )
-
-        await _run_evolution_loop(session, resolved_date, contents)
 
         return build_response(
             trade_date=resolved_date,

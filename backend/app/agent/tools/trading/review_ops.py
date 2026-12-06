@@ -7,13 +7,14 @@
 """
 
 from datetime import date
-from typing import Any
+from typing import Any, Literal
 
 from langchain_core.tools import BaseTool, tool
 
 from app.agent.tools.page_event import page_event
 from app.core.database import AsyncSessionLocal
-from app.services.trading.agent_review_periods import ReviewPeriod, ReviewScope
+
+ReviewPeriodArg = Literal["day", "week", "month", "quarter", "half_year", "year"]
 
 
 def make_generate_review_tool(agent_key: str) -> BaseTool:
@@ -21,9 +22,9 @@ def make_generate_review_tool(agent_key: str) -> BaseTool:
 
     @tool
     async def generate_trading_review(
-        period: ReviewPeriod | None = None,
+        period: ReviewPeriodArg | None = None,
         trade_date: str | None = None,
-        scope: ReviewScope = "current",
+        scope: Literal["current", "previous"] = "current",
         start_date: str | None = None,
         end_date: str | None = None,
         regenerate: bool = False,
@@ -50,9 +51,7 @@ def make_generate_review_tool(agent_key: str) -> BaseTool:
         """
         from app.core.exceptions import AppError
         from app.services.trading import agent_registry, agent_review_service
-        from app.services.trading.agent_review_periods import (
-            DEFAULT_REVIEW_PERIOD,
-        )
+        from app.services.trading.agent_review_periods import DEFAULT_REVIEW_PERIOD
 
         def _parse(raw: str | None, name: str) -> tuple[date | None, dict[str, Any] | None]:
             if not raw:
@@ -73,7 +72,9 @@ def make_generate_review_tool(agent_key: str) -> BaseTool:
             return end_error
         if (parsed_start is None) != (parsed_end is None):
             return {"error": "自定义区间须同时提供 start_date 与 end_date"}
-        resolved_period = period or (None if parsed_start is not None else DEFAULT_REVIEW_PERIOD)
+        resolved_period = period or (
+            None if parsed_start is not None else DEFAULT_REVIEW_PERIOD
+        )
 
         async with AsyncSessionLocal() as session:
             try:
@@ -103,7 +104,9 @@ def make_generate_review_tool(agent_key: str) -> BaseTool:
             "overall": content.overall,
             "bias": content.bias,
             "suggestion": content.suggestion,
-            "sections": [{"key": s.key, "title": s.title} for s in content.sections],
+            "sections": [
+                {"key": s.key, "title": s.title} for s in content.sections
+            ],
             "trades_count": len(content.trades),
             "experiences_count": len(content.experiences),
             "no_target_reason": content.no_target_reason,

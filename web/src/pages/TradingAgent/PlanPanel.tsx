@@ -6,10 +6,9 @@
  * + plans + executingPlanDate）。缺省显示「最近一份 ≤ 今天」的计划（计划
  * T 日制定、T+1 盘中执行，打开即正在执行/最新生成的那份）；卡片头日期轴
  * 标注制定→执行对应关系；选中无计划的日期时按 executingPlanDate 引导跳回
- * 正在执行的那份。状态分色：active 待触发 / pending 等待中（跨日存续至
- * valid_until，超期未触发自动失效）/ triggered 已触发 / executed 已成交 /
- * failed 未成交（委托撤/拒）/ expired 已失效 / cancelled 已取消 / invalid
- * 计划失效；active 计划可人工取消。标的
+ * 正在执行的那份。状态分色：active 待触发 / triggered 已触发 / executed
+ * 已成交 / failed 未成交（委托撤/拒）/ expired 已失效 / cancelled 已取消 /
+ * invalid 计划失效；active 计划可人工取消。标的
  * 可点跳个股详情；sell 为持仓止损/止盈条件单（同股可与买入计划并存），
  * buy 按截至计划日持仓标注建仓/增持（heldVolume）。计划卡尾部展示当日
  * 盘中校准修正单历史（§11.5，amendments 按 planId/newPlanId 归组）。
@@ -34,7 +33,6 @@ import { DATE_FORMAT } from '@/utils/formatters'
 
 const STATUS_META: Record<ApiTradingAgentPlan['status'], { label: string; color: string }> = {
   active: { label: '待触发', color: 'processing' },
-  pending: { label: '等待中', color: 'cyan' },
   triggered: { label: '已触发', color: 'warning' },
   executed: { label: '已成交', color: 'success' },
   failed: { label: '未成交', color: 'warning' },
@@ -133,20 +131,8 @@ function PlanRow({
           委托号 {plan.triggeredClOrdId}
         </div>
       )}
-      {plan.status === 'pending' && plan.validUntil && (
-        <div className="mt-1 text-xs text-cyan-300/80">
-          跨日等待中 · 有效期至 {plan.validUntil}（超期未触发自动失效）
-          {plan.thesisId ? ` · 挂载意图 #${plan.thesisId}` : ''}
-        </div>
-      )}
-      {plan.invalidReason && (
-        <div
-          className={`mt-1 text-xs ${
-            plan.status === 'invalid' ? 'text-red-400' : 'text-orange-300'
-          }`}
-        >
-          {plan.invalidReason}
-        </div>
+      {plan.status === 'invalid' && plan.invalidReason && (
+        <div className="mt-1 text-xs text-red-400">{plan.invalidReason}</div>
       )}
       {amendments.length > 0 && (
         <div className="mt-1 space-y-1 border-t border-white/5 pt-1">

@@ -6,7 +6,6 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from celery.exceptions import Retry, SoftTimeLimitExceeded
 
-from collector import celery_tasks
 from collector.celery_tasks import (
     AsyncTask,
     CollectorTaskFailedError,
@@ -414,9 +413,9 @@ class TestRunCollectorTask:
 
         with patch("collector.celery_tasks._update_task_schedule_state", new=AsyncMock()):
             task.run({"task": "quote"})
-            first_loop = celery_tasks._process_loop
+            first_loop = task._loop
             task.run({"task": "quote"})
-            second_loop = celery_tasks._process_loop
+            second_loop = task._loop
 
         task.pop_request()
 
@@ -448,5 +447,5 @@ class TestRunCollectorTask:
         task.pop_request()
 
         mock_dispose.assert_not_called()
-        if celery_tasks._process_loop is not None:
-            celery_tasks._process_loop.close()
+        if task._loop is not None:
+            task._loop.close()

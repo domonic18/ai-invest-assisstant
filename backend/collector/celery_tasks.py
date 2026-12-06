@@ -19,7 +19,6 @@ from curl_cffi.requests import Session as CffiSession
 from sqlalchemy import select
 
 from app.constants.collector import CollectorStatus
-from app.core.config import get_settings
 from app.core.database import AsyncSessionLocal
 from app.models.collector_dead_letter import CollectorDeadLetter
 from app.models.collector_log import CollectorLog
@@ -72,9 +71,6 @@ def _retry_countdown(options: dict[str, Any], retries: int) -> int:
     return int(min(base * (2**retries), cap))
 
 
-_process_loop: asyncio.AbstractEventLoop | None = None
-
-
 class AsyncTask(Task):
     """在子进程持久事件循环上运行异步代码的 Celery 任务基类。
 
@@ -84,18 +80,16 @@ class AsyncTask(Task):
     ``asyncpg.exceptions.InterfaceError: another operation is in progress``。
 
     每个子进程保持一个循环可消除这种跨循环连接复用，让连接池正常预热。
-    循环必须是进程级共享而非任务实例级：全局引擎连接池由进程内所有任务类
-    共用，若各任务类各持一个循环，后跑的任务会在别人的循环的连接上检出
-    （Future attached to a different loop）。
     """
 
+    _loop: asyncio.AbstractEventLoop | None = None
+
     def _ensure_loop(self) -> asyncio.AbstractEventLoop:
-        """返回子进程事件循环，必要时创建（进程内所有任务类共享）。"""
-        global _process_loop
-        if _process_loop is None or _process_loop.is_closed():
-            _process_loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(_process_loop)
-        return _process_loop
+        """返回子进程事件循环，必要时创建。"""
+        if self._loop is None or self._loop.is_closed():
+            self._loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(self._loop)
+        return self._loop
 
 
 class LogAwareTask(AsyncTask):
@@ -112,10 +106,6 @@ class LogAwareTask(AsyncTask):
         """重试耗尽或失败为永久性时被调用。"""
         try:
             payload = args[0] if args else {}
-            if not isinstance(payload, dict):
-                # 非 dict 参数任务（如 run_backtest_experiment(args=[exp_id])）：
-                # 包一层保住死信记录，失败状态由任务自身落库
-                payload = {"task": self.name, "args": list(args)}
             log_id = payload.get("log_id")
             task_name = payload.get("task", "unknown")
             error_msg = _truncate("".join(traceback.format_exception(exc)))
@@ -477,53 +467,3 @@ def _result_to_dict(result: CollectResult) -> dict[str, Any]:
         "finished_at": result.finished_at.isoformat() if result.finished_at else None,
         "metadata": result.metadata or {},
     }
-
-
-@app.task(
-    bind=True,
-    base=LogAwareTask,
-    name="collector.celery_tasks.run_backtest_experiment",
-    soft_time_limit=get_settings().backtest_run_soft_time_limit,
-    time_limit=get_settings().backtest_run_time_limit,
-)
-def run_backtest_experiment(self: LogAwareTask, experiment_id: int) -> dict[str, Any]:
-    """后台执行回放回测实验（docs/arch/12 §5 M2 编排层）。
-
-    heavy 队列、时限放宽到 4h（长窗口全程约 2-5 分钟/交易日）；实验状态与
-    错误自落 backtest_experiment（runner 内建），不走采集死信链路。
-    """
-    configure_logging()
-
-    async def _execute() -> dict[str, Any]:
-        from app.services.backtest.runner import run_experiment
-
-        summary = await run_experiment(experiment_id)
-        return {
-            "experiment_id": experiment_id,
-            "status": "done",
-            "predictions": summary.get("predictions"),
-            "anchors": summary.get("anchors"),
-        }
-
-    loop = self._ensure_loop()
-    return loop.run_until_complete(_execute())
-
-
-@app.task(
-    bind=True,
-    base=LogAwareTask,
-    name="collector.celery_tasks.analyze_backtest_experiment",
-    soft_time_limit=get_settings().backtest_analyze_soft_time_limit,
-    time_limit=get_settings().backtest_analyze_time_limit,
-)
-def analyze_backtest_experiment(self: LogAwareTask, experiment_id: int) -> dict[str, Any]:
-    """离线洞察分析：评分+逐日摘要 → LLM 结构化问题清单（方案 #12 §4.5）。"""
-    configure_logging()
-
-    async def _execute() -> dict[str, Any]:
-        from app.services.backtest.insights import analyze_experiment
-
-        return await analyze_experiment(experiment_id)
-
-    loop = self._ensure_loop()
-    return loop.run_until_complete(_execute())

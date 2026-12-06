@@ -14,7 +14,6 @@ from app.services.trading.agent_plan_schemas import (
     AgentDailyPlanContent,
     PlanSelectionItem,
     PlanTradePlanItem,
-    ThesisDraftItem,
 )
 
 _TRADE_DATE = date(2026, 7, 15)  # Wednesday
@@ -35,9 +34,6 @@ def _agent() -> SimpleNamespace:
 def _content_dict() -> dict:
     return {
         "trade_date": _TRADE_DATE.isoformat(),
-        "regime_check": {"stance": "maintain", "rationale": "量能维持，阶段仍成立"},
-        "thesis_reviews": [],
-        "theses": [],
         "selections": [{"stock_code": "600000", "reason": "复盘主线延续", "confidence": 0.8}],
         "plans": [
             {
@@ -50,8 +46,6 @@ def _content_dict() -> dict:
                 "stop_loss": 9.5,
                 "position_pct": 10,
                 "basis": "当日复盘解读 + 涨停归因",
-                "thesis_ref": None,
-                "max_wait_days": None,
             }
         ],
         "stand_aside_reason": None,
@@ -73,15 +67,7 @@ class TestSchemaContract:
     def test_content_fields_all_required(self) -> None:
         """LLM 结构化输出契约铁律：字段禁默认值（默认值不进 required）。"""
         required = set(AgentDailyPlanContent.model_json_schema()["required"])
-        assert {
-            "trade_date",
-            "regime_check",
-            "thesis_reviews",
-            "theses",
-            "selections",
-            "plans",
-            "stand_aside_reason",
-        } <= required
+        assert {"trade_date", "selections", "plans", "stand_aside_reason"} <= required
 
     def test_plan_item_fields_all_required(self) -> None:
         required = set(PlanTradePlanItem.model_json_schema()["required"])
@@ -95,43 +81,11 @@ class TestSchemaContract:
             "stop_loss",
             "position_pct",
             "basis",
-            "thesis_ref",
-            "max_wait_days",
         } <= required
-
-    def test_theses_refs_unique(self) -> None:
-        """新建 thesis 草稿 ref 不得重复（plans.thesis_ref 引用唯一性前提）。"""
-        drafts = [
-            {
-                "ref": "new-1",
-                "direction": "long",
-                "scope": "market",
-                "target": None,
-                "thesis": "放量突破下降通道",
-                "rationale": "量能连续 3 日 1.6 万亿",
-                "invalidation_conditions": ["量能回落至 1.2 万亿以下"],
-                "valid_until": None,
-                "max_wait_days": 5,
-            }
-        ]
-        with pytest.raises(ValueError, match="ref 存在重复"):
-            AgentDailyPlanContent.model_validate(
-                {
-                    **_content_dict(),
-                    "theses": drafts + [drafts[0]],
-                }
-            )
 
     def test_stand_aside_reason_required_when_both_empty(self) -> None:
         """空仓必答约束：双空且原因空白即违约（ValidationError 触发结构化输出重试）。"""
-        base = {
-            "trade_date": _TRADE_DATE.isoformat(),
-            "regime_check": {"stance": "maintain", "rationale": "复核"},
-            "thesis_reviews": [],
-            "theses": [],
-            "selections": [],
-            "plans": [],
-        }
+        base = {"trade_date": _TRADE_DATE.isoformat(), "selections": [], "plans": []}
         with pytest.raises(ValueError, match="stand_aside_reason"):
             AgentDailyPlanContent.model_validate(base)
         with pytest.raises(ValueError, match="stand_aside_reason"):
@@ -288,10 +242,6 @@ class TestGenerateDailyPlan:
                 return_value=(content, {}),
             ),
             patch(
-                "app.services.trading.agent_plan_service.agent_plan_gate.apply_plan_gate",
-                AsyncMock(return_value=(content, {})),
-            ) as gate_mock,
-            patch(
                 "app.repositories.review.ai_analysis_repository.insert_result",
                 AsyncMock(return_value=42),
             ) as insert_mock,
@@ -307,7 +257,6 @@ class TestGenerateDailyPlan:
         assert result.cached is False
         assert result.dropped_codes == ["999999"]
         llm_mock.assert_awaited_once()
-        gate_mock.assert_awaited_once()
         insert_mock.assert_awaited_once()
         assert insert_mock.await_args.kwargs["skill_id"] == "trading-short-line"
         persist_mock.assert_awaited_once()
@@ -546,12 +495,6 @@ class TestRecorderWiring:
                 return_value=(content, {}),
             ),
             patch(
-                "app.services.trading.agent_plan_service.agent_plan_gate.apply_plan_gate",
-                AsyncMock(
-                    return_value=(content, {"tier": "normal", "reason": "r", "rejected": {}})
-                ),
-            ),
-            patch(
                 "app.repositories.review.ai_analysis_repository.insert_result",
                 AsyncMock(return_value=42),
             ),
@@ -577,11 +520,10 @@ class TestRecorderWiring:
         assert summary["price_violations"] == {}
         assert summary["selections"] == 1
         assert summary["plans"] == 1
-        assert summary["plan_gate_tier"] == "normal"
         # input.* 步骤由 collect_plan_input 记录：recorder 透传
         assert collect_mock.await_args.kwargs["recorder"] is rec
         step_keys = [call.args[0] for call in rec.step.call_args_list]
-        assert step_keys == ["precheck", "llm", "validate", "gate", "persist"]
+        assert step_keys == ["precheck", "llm", "validate", "persist"]
 
 
 @pytest.mark.unit
@@ -646,11 +588,6 @@ class TestCollectPlanInput:
                 ".build_methodology_input",
                 AsyncMock(return_value={"disciplines": [{"id": 2086}]}),
             ) as build_mock,
-            patch.object(
-                agent_plan_input, "_pending_thesis_rows", AsyncMock(return_value=([], []))
-            ),
-            patch.object(agent_plan_input, "_regime_block", AsyncMock(return_value=None)),
-            patch.object(agent_plan_input, "_auction_recent", AsyncMock(return_value=None)),
         ):
             plan_input, _ = await agent_plan_input.collect_plan_input(
                 AsyncMock(), _agent(), 7, _TRADE_DATE
@@ -658,8 +595,6 @@ class TestCollectPlanInput:
 
         assert plan_input["methodology"] == {"disciplines": [{"id": 2086}]}
         assert plan_input["memories"] == [{"title": "禁追高"}]
-        assert plan_input["pending_theses"] == []
-        assert plan_input["market_regime"] is None
         assert "主线高位分歧" in build_mock.await_args.kwargs["query_text"]
 
     @pytest.mark.asyncio
@@ -695,11 +630,6 @@ class TestCollectPlanInput:
                 ".build_methodology_input",
                 AsyncMock(return_value=None),
             ),
-            patch.object(
-                agent_plan_input, "_pending_thesis_rows", AsyncMock(return_value=([], []))
-            ),
-            patch.object(agent_plan_input, "_regime_block", AsyncMock(return_value=None)),
-            patch.object(agent_plan_input, "_auction_recent", AsyncMock(return_value=None)),
         ):
             plan_input, _ = await agent_plan_input.collect_plan_input(
                 AsyncMock(), _agent(), 7, _TRADE_DATE
@@ -887,8 +817,7 @@ class TestPriceAnchors:
     @pytest.mark.asyncio
     async def test_reads_db_bars_first(self) -> None:
         bars = [
-            SimpleNamespace(close=10.0 + i, high=10.0 + i, low=9.5 + i, trade_date=_TRADE_DATE)
-            for i in range(5)
+            SimpleNamespace(close=10.0 + i, trade_date=_TRADE_DATE) for i in range(5)
         ]
         session = AsyncMock()
         with patch(
@@ -902,8 +831,6 @@ class TestPriceAnchors:
         assert anchors["600000"]["close"] == 14.0
         assert anchors["600000"]["prev_close"] == 13.0
         assert anchors["600000"]["ma5"] == 12.0
-        assert anchors["600000"]["high_20"] == 14.0
-        assert anchors["600000"]["low_20"] == 9.5
 
     @pytest.mark.asyncio
     async def test_missing_code_fetched_and_upserted(self) -> None:
@@ -964,7 +891,7 @@ class TestPriceAnchors:
         stored = upsert_mock.await_args.args[1]
         assert len(stored) == 250
         assert stored[-1]["trade_date"] == date.fromordinal(base.toordinal() + 299)
-        assert len(anchor_rows) == 20
+        assert len(anchor_rows) == 6
         assert anchor_rows[-1]["close"] == 10.0 + 299
 
     @pytest.mark.asyncio
@@ -1034,11 +961,6 @@ class TestPriceAnchors:
                 "_price_anchors",
                 AsyncMock(return_value=({}, ["002913"])),
             ),
-            patch.object(
-                agent_plan_input, "_pending_thesis_rows", AsyncMock(return_value=([], []))
-            ),
-            patch.object(agent_plan_input, "_regime_block", AsyncMock(return_value=None)),
-            patch.object(agent_plan_input, "_auction_recent", AsyncMock(return_value=None)),
         ):
             plan_input, _ = await agent_plan_input.collect_plan_input(
                 AsyncMock(), _agent(), 7, _TRADE_DATE
@@ -1046,53 +968,6 @@ class TestPriceAnchors:
         assert plan_input["stock_anomalies"] == []
         assert plan_input["unanchored_codes"] == ["002913"]
         assert plan_input["price_anchors"] == {}
-
-
-@pytest.mark.unit
-class TestValidateThesisRefs:
-    """thesis_ref 归一校验（fail-soft）：幻觉引用降级纯日内，不阻塞计划。"""
-
-    def _pending(self) -> list[dict]:
-        return [{"thesis_id": 12}, {"thesis_id": 13}]
-
-    def _draft(self) -> ThesisDraftItem:
-        return ThesisDraftItem(
-            ref="new-1",
-            direction="long",
-            scope="stock",
-            target="600000",
-            thesis="缩量回踩后放量修复",
-            rationale="主线板块资金净流入",
-            invalidation_conditions=["跌破止损位"],
-            valid_until=None,
-            max_wait_days=3,
-        )
-
-    def test_existing_and_draft_refs_kept(self) -> None:
-        content = _content().model_copy(
-            update={
-                "theses": [self._draft()],
-                "plans": [
-                    _content().plans[0].model_copy(update={"thesis_ref": "12"}),
-                    _content().plans[0].model_copy(update={"thesis_ref": "new-1"}),
-                ],
-            }
-        )
-        validated, unmatched = agent_plan_service._validate_thesis_refs(
-            content, self._pending()
-        )
-        assert [p.thesis_ref for p in validated.plans] == ["12", "new-1"]
-        assert unmatched == []
-
-    def test_unmatched_ref_degrades_to_intraday(self) -> None:
-        content = _content().model_copy(
-            update={"plans": [_content().plans[0].model_copy(update={"thesis_ref": "99"})]}
-        )
-        validated, unmatched = agent_plan_service._validate_thesis_refs(
-            content, self._pending()
-        )
-        assert validated.plans[0].thesis_ref is None
-        assert unmatched == ["99"]
 
 
 @pytest.mark.unit
@@ -1117,32 +992,6 @@ class TestPlanReadPaths:
         assert content is not None
         assert content.stand_aside_reason is None
         assert content.selections[0].stock_code == "600000"
-
-    @pytest.mark.asyncio
-    async def test_load_cached_backfills_evolution_keys(self) -> None:
-        """三步契约上线前的旧快照（缺 regime_check/thesis_reviews/theses 与计划
-        thesis_ref 键）补哨兵/空值兼容加载，计划按纯日内解读（兼容红线）。"""
-        legacy = _content_dict()
-        for key in ("regime_check", "thesis_reviews", "theses"):
-            legacy.pop(key)
-        legacy["plans"] = [
-            {k: v for k, v in legacy["plans"][0].items() if k not in ("thesis_ref", "max_wait_days")}
-        ]
-        row = MagicMock()
-        row.structured_output = legacy
-        with patch(
-            "app.repositories.review.ai_analysis_repository.load_latest_success",
-            AsyncMock(return_value=row),
-        ):
-            content = await agent_plan_service._load_cached(
-                AsyncMock(), "trading-short-line", "hash"
-            )
-
-        assert content is not None
-        assert content.regime_check.stance == "maintain"
-        assert content.thesis_reviews == []
-        assert content.theses == []
-        assert all(p.thesis_ref is None and p.max_wait_days is None for p in content.plans)
 
     @pytest.mark.asyncio
     async def test_load_plan_content_for_date_unbound_account_returns_none(self) -> None:

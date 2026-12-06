@@ -1,14 +1,10 @@
-"""盘中自主执行链编排（见 docs/arch/10-simulated-trading.md §7-§9、方案 #11 §6.2）。
+"""盘中自主执行链编排（见 docs/arch/10-simulated-trading.md §7-§9）。
 
 四层栈：L0 确定性判定 → L1 判断模型（一次 ask_decision 批量提问全部触发
 计划）→ L2 阈值抑制留痕 → L3 落 ``paper_trade_exec_observation`` 观测行。
 判定核（L0→L2 纯决策）在 ``agent_intraday_decision``，broker 触达与未结
 对账在 ``agent_intraday_exec``，本模块只做编排：拉 agent/计划集、聚合
 行情、推进观测与计数。
-
-跨日存续（方案 #11 §6.2）：带等待窗口的计划尾盘未触发 → pending（本模块
-``run_tail_check`` 条件过期换算 valid_until），后续 tick 持续纳入触发直至
-valid_until；超期与意图失效的收口在 ``agent_plan_preopen``（开盘前预检）。
 
 ``intraday_exec_mode`` 三态语义：``shadow`` 全链路判断留痕不下单（影子期
 校准数据集）；``active`` 触发即真实下单并推进计划状态机；``off`` 不进入
@@ -21,7 +17,7 @@ from datetime import date, datetime, timedelta
 from datetime import time as dt_time
 from typing import Any
 
-from sqlalchemy import and_, func, or_, select, tuple_, update
+from sqlalchemy import func, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.clock import CN_TZ, utc_now
@@ -35,8 +31,7 @@ from app.models.kline import KlineMinute
 from app.models.paper_trade import PaperTradeExecObservation, TradingAgent
 from app.services.admin.decision_model_service import ask_decision
 from app.services.admin.llm_config_service import LLMConfigNotConfiguredError
-from app.services.market import trade_calendar_service
-from app.services.trading import agent_registry, agent_thesis_service
+from app.services.trading import agent_registry
 from app.services.trading.agent_intraday_decision import (
     ACTION_EXECUTE,
     ACTION_SUPPRESS,
@@ -78,9 +73,7 @@ async def run_tick(
     """执行一次盘中 tick：active Agent 生效计划集（最近一份 ≤ 当日）过 L0→L1→L2→观测。
 
     消费集经 ``get_intraday_agents``（``intraday_paused`` 冻结的 Agent 本 tick
-    完全短路：不评判、不下单、不写观测）。触发范围 = 生效计划集的
-    active/pending 行 ∪ 更早日期仍未超 valid_until 的 pending 行（跨日存续，
-    方案 #11 §6.2），且一律不超 valid_until。判断模型对全部触发计划只发起一次
+    完全短路：不评判、不下单、不写观测）。判断模型对全部触发计划只发起一次
     批量 ``ask_decision``；shadow 模式不下单，active 模式经 ``execute_agent_order``
     下单并推进计划状态机。返回计数器（evaluated/candidates/executed/suppressed/degraded）。
     ``minute_bars`` 为当日分钟线序列（``load_minute_bars`` 产出），供分时形态题作答。
@@ -106,20 +99,8 @@ async def run_tick(
             await session.scalars(
                 select(AgentTradePlan).where(
                     AgentTradePlan.agent_key == agent.agent_key,
-                    # 生效计划集（最近一份 ≤ 当日）∪ 更早日期仍未超期的跨日 pending
-                    or_(
-                        AgentTradePlan.plan_date == effective_date,
-                        and_(
-                            AgentTradePlan.status == "pending",
-                            AgentTradePlan.valid_until.isnot(None),
-                            AgentTradePlan.valid_until >= trade_date,
-                        ),
-                    ),
-                    AgentTradePlan.status.in_(["active", "pending"]),
-                    or_(
-                        AgentTradePlan.valid_until.is_(None),
-                        AgentTradePlan.valid_until >= trade_date,
-                    ),
+                    AgentTradePlan.plan_date == effective_date,
+                    AgentTradePlan.status == "active",
                 )
             )
         )
@@ -139,7 +120,7 @@ async def run_tick(
                     update(AgentTradePlan)
                     .where(
                         AgentTradePlan.id == plan.id,
-                        AgentTradePlan.status.in_(["active", "pending"]),
+                        AgentTradePlan.status == "active",
                     )
                     .values(
                         status="invalid",
@@ -294,24 +275,15 @@ async def run_tail_check(
     quotes: dict[str, dict[str, Any]],
     recorders: dict[str, AgentRunRecorder] | None = None,
 ) -> dict[str, int]:
-    """尾盘强检（14:50-15:00，纯 L0）：生效计划集按「条件过期」收口 + 持仓对止损。
+    """尾盘强检（14:50-15:00，纯 L0）：生效计划集未触发行置 expired + 持仓对止损。
 
     消费对象与 run_tick 同源（``get_intraday_agents``，``intraday_paused`` 冻结
-    的 Agent 跳过——其计划集不推进状态、持仓不做止损强检）。收口规则（方案
-    #11 §6.2）：带等待窗口（valid_until / max_wait_days / thesis.valid_until）
-    且意图仍存活的计划未触发 → ``pending``（等待后续 tick 触发）；纯日内计划
-    → ``expired``（与历史行为完全一致）；关联 thesis 已失效的计划 →
-    ``expired``（意图消失，不进等待）。状态短路幂等（仅 active 行参与收口，
-    保证一份计划集只喂一个会话）；持仓止损强检覆盖该计划集内有计划的持仓
-    标的（stop_loss 取计划值），shadow 只落观测。
+    的 Agent 跳过——其计划集不推进 expired、持仓不做止损强检）；状态
+    短路幂等（仅 active 行推进 expired，保证一份计划集只喂一个会话）；
+    持仓止损强检覆盖该计划集内有计划的持仓标的（stop_loss 取计划值），
+    shadow 只落观测。
     """
-    counters = {
-        "expired": 0,
-        "pending": 0,
-        "checked": 0,
-        "triggered": 0,
-        "executed": 0,
-    }
+    counters = {"expired": 0, "checked": 0, "triggered": 0, "executed": 0}
     agents = await agent_registry.get_intraday_agents(session)
     plan_dates = await _effective_plan_dates(session, trade_date)
     for agent in agents:
@@ -319,42 +291,16 @@ async def run_tail_check(
         effective_date = plan_dates.get(agent.agent_key)
         if effective_date is None:
             continue
-        active_rows = list(
-            await session.scalars(
-                select(AgentTradePlan).where(
-                    AgentTradePlan.agent_key == agent.agent_key,
-                    AgentTradePlan.plan_date == effective_date,
-                    AgentTradePlan.status == "active",
-                )
+        result = await session.execute(
+            update(AgentTradePlan)
+            .where(
+                AgentTradePlan.agent_key == agent.agent_key,
+                AgentTradePlan.plan_date == effective_date,
+                AgentTradePlan.status == "active",
             )
+            .values(status="expired", updated_at=utc_now())
         )
-        thesis_map = await agent_thesis_service.theses_by_ids(
-            session, {p.thesis_id for p in active_rows if p.thesis_id is not None}
-        )
-        for plan in active_rows:
-            thesis = thesis_map.get(plan.thesis_id) if plan.thesis_id is not None else None
-            if thesis is not None and thesis.status != "active":
-                plan.status = "expired"
-                plan.invalid_reason = (
-                    f"关联交易主张已失效（thesis#{thesis.id} status={thesis.status}）："
-                    f"{(thesis.invalidated_reason or '未说明理由')[:160]}"
-                )
-                counters["expired"] += 1
-                continue
-            valid_until = plan.valid_until
-            if valid_until is None and plan.max_wait_days:
-                valid_until = await _advance_trading_days(
-                    session, plan.plan_date, plan.max_wait_days
-                )
-            if valid_until is None and thesis is not None:
-                valid_until = thesis.valid_until
-            if valid_until is None:
-                plan.status = "expired"
-                counters["expired"] += 1
-            else:
-                plan.valid_until = valid_until
-                plan.status = "pending"
-                counters["pending"] += 1
+        counters["expired"] += int(getattr(result, "rowcount", 0) or 0)
 
         account = await _account_or_none(session, agent.agent_key)
         if account is None:
@@ -419,13 +365,6 @@ async def run_tail_check(
     return counters
 
 
-async def _advance_trading_days(
-    session: AsyncSession, start: date, days: int
-) -> date | None:
-    """自 start 推进 days 个交易日（max_wait_days → valid_until 换算，统一口径）。"""
-    return await trade_calendar_service.advance_trading_days(session, start, days)
-
-
 async def _effective_plan_dates(
     session: AsyncSession, trade_date: date
 ) -> dict[str, date]:
@@ -433,8 +372,7 @@ async def _effective_plan_dates(
 
     计划于 T 日盘后生成（plan_date=T），实际供 T+1 起的盘中会话消费，
     故消费按各 Agent 最近一份而非精确当日匹配；当日尾盘强检会把消费过
-    的计划收口（纯日内 expired / 跨日 pending），跨日 pending 行由 tick
-    的第二分支持续纳入触发范围直至 valid_until。
+    的计划推进 expired，保证一份计划集只喂一个会话、不会跨日复用。
     """
     rows = await session.execute(
         select(AgentTradePlan.agent_key, func.max(AgentTradePlan.plan_date))

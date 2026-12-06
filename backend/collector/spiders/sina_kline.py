@@ -1,6 +1,5 @@
 """基于 akshare 的新浪 K 线采集器。"""
 
-import asyncio
 from typing import Any
 
 import structlog
@@ -18,10 +17,14 @@ logger = structlog.get_logger(__name__)
 
 async def _fetch_watchlist_codes() -> list[str]:
     """默认采集范围：全部自选股代码去重升序；空集返回空列表（跳过采集）。"""
-    session_maker = async_sessionmaker(get_engine(), class_=AsyncSession, expire_on_commit=False)
+    session_maker = async_sessionmaker(
+        get_engine(), class_=AsyncSession, expire_on_commit=False
+    )
     async with session_maker() as session:
         rows = await session.execute(
-            select(UserWatchlist.stock_code).distinct().order_by(UserWatchlist.stock_code)
+            select(UserWatchlist.stock_code)
+            .distinct()
+            .order_by(UserWatchlist.stock_code)
         )
         return [row[0] for row in rows.all()]
 
@@ -32,6 +35,8 @@ class SinaKlineCollector(BaseKlineCollector):
     async def collect(
         self, symbols: list[str] | None = None, **kwargs: Any
     ) -> list[dict[str, Any]]:
+        import akshare as ak  # type: ignore[import-untyped]
+
         symbols = symbols or await fetch_kline_universe_codes()
         raw: list[dict[str, Any]] = []
 
@@ -42,14 +47,12 @@ class SinaKlineCollector(BaseKlineCollector):
                 logger.warning("kline_universe_skipped_non_a_share", symbol=symbol)
                 continue
             sina_symbol = self._to_sina_symbol(symbol)
-            try:
-                # akshare 是同步 requests（部分退市票会无限挂起且阻塞事件循环），
-                # to_thread + 超时：单票失败只跳过该票，不废整批、不挂死任务
-                df = await asyncio.wait_for(asyncio.to_thread(self._fetch, sina_symbol), timeout=15)
-                date_col = "day" if self.period == "minute" else "date"
-            except (TimeoutError, Exception) as exc:  # noqa: BLE001
-                logger.warning("sina_kline_symbol_failed", symbol=symbol, error=str(exc))
-                continue
+            if self.period == "minute":
+                df = ak.stock_zh_a_minute(symbol=sina_symbol, period="1")
+                date_col = "day"
+            else:
+                df = ak.stock_zh_a_daily(symbol=sina_symbol)
+                date_col = "date"
 
             if df is None or df.empty:
                 continue
@@ -73,14 +76,6 @@ class SinaKlineCollector(BaseKlineCollector):
                 )
 
         return raw
-
-    def _fetch(self, sina_symbol: str) -> Any:
-        """同步拉取（线程池内执行）：period 由实例状态决定接口。"""
-        import akshare as ak  # type: ignore[import-untyped]
-
-        if self.period == "minute":
-            return ak.stock_zh_a_minute(symbol=sina_symbol, period="1")
-        return ak.stock_zh_a_daily(symbol=sina_symbol)
 
     @staticmethod
     def _is_a_share(symbol: str) -> bool:

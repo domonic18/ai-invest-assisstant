@@ -5,15 +5,8 @@
 所有业务日期（交易日判定、K 线/竞价/研报的默认日期区间）必须使用本模块；
 数据库与日志的时间戳字段（timestamptz）仍统一使用 UTC
 （``datetime.now(timezone.utc)``，禁止 naive 的 ``datetime.utcnow()``）。
-
-另提供「数据截至日」contextvar（as-of）：回放回测子树由 runner 按回放日
-设置，所有「读最新数据」的路径（最近交易日解析、锚点兜底现拉、竞价近 N 日）
-截断到该日；生产路径不设置，行为不变。
 """
 
-from collections.abc import Iterator
-from contextlib import contextmanager
-from contextvars import ContextVar
 from datetime import date, datetime, time, timezone
 from zoneinfo import ZoneInfo
 
@@ -21,8 +14,6 @@ CN_TZ = ZoneInfo("Asia/Shanghai")
 
 __all__ = [
     "CN_TZ",
-    "as_of_date",
-    "get_as_of_date",
     "in_tail_check_window",
     "in_trading_session",
     "now_cn",
@@ -52,24 +43,6 @@ def today_cn() -> date:
 def utc_now() -> datetime:
     """当前 aware UTC 时间；timestamptz 列默认值与日志时间戳统一使用本函数。"""
     return datetime.now(timezone.utc)
-
-
-_as_of: ContextVar[date | None] = ContextVar("data_as_of_date", default=None)
-
-
-def get_as_of_date() -> date | None:
-    """当前上下文的数据截至日；回放回测子树由 runner 设置，生产恒为 None。"""
-    return _as_of.get()
-
-
-@contextmanager
-def as_of_date(day: date | None) -> Iterator[None]:
-    """协程级设置数据截至日：回放子树内「最新数据」读取须截断到该日。"""
-    token = _as_of.set(day)
-    try:
-        yield
-    finally:
-        _as_of.reset(token)
 
 
 def in_trading_session(now: datetime | None = None) -> bool:

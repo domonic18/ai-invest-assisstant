@@ -4,12 +4,11 @@
 """
 
 from datetime import date
-from typing import Any
+from typing import Any, Literal
 
 from langchain_core.tools import BaseTool, tool
 
 from app.core.database import AsyncSessionLocal
-from app.services.trading.agent_review_periods import ReviewPeriod, ReviewScope
 
 
 def make_get_review_tool(agent_key: str) -> BaseTool:
@@ -17,9 +16,9 @@ def make_get_review_tool(agent_key: str) -> BaseTool:
 
     @tool
     async def get_daily_review(
-        period: ReviewPeriod | None = None,
+        period: Literal["day", "week", "month", "quarter", "half_year", "year"] | None = None,
         trade_date: str | None = None,
-        scope: ReviewScope = "current",
+        scope: Literal["current", "previous"] = "current",
         start_date: str | None = None,
         end_date: str | None = None,
     ) -> dict[str, Any]:
@@ -37,9 +36,7 @@ def make_get_review_tool(agent_key: str) -> BaseTool:
             suggestion 建议、experiences 已沉淀经验。尚未生成时返回 not_ready。
         """
         from app.services.trading import agent_review_service
-        from app.services.trading.agent_review_periods import (
-            DEFAULT_REVIEW_PERIOD,
-        )
+        from app.services.trading.agent_review_periods import DEFAULT_REVIEW_PERIOD
 
         def _parse(raw: str | None, name: str) -> tuple[date | None, dict[str, Any] | None]:
             if not raw:
@@ -60,7 +57,9 @@ def make_get_review_tool(agent_key: str) -> BaseTool:
             return end_error
         if (parsed_start is None) != (parsed_end is None):
             return {"error": "自定义区间须同时提供 start_date 与 end_date"}
-        resolved_period = period or (None if parsed_start is not None else DEFAULT_REVIEW_PERIOD)
+        resolved_period = period or (
+            None if parsed_start is not None else DEFAULT_REVIEW_PERIOD
+        )
 
         from app.core.exceptions import AppError
 
@@ -73,7 +72,9 @@ def make_get_review_tool(agent_key: str) -> BaseTool:
                 end_date=parsed_end,
             )
             async with AsyncSessionLocal() as session:
-                content = await agent_review_service.get_review(session, agent_key, request)
+                content = await agent_review_service.get_review(
+                    session, agent_key, request
+                )
         except AppError as exc:
             return {"error": str(exc)}
 

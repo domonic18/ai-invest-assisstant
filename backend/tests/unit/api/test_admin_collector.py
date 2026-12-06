@@ -109,11 +109,8 @@ class TestAdminCollectorEndpoints:
         assert response.status_code == 200
         items = response.json()["items"]
         names = {item["name"] for item in items}
-        assert len(items) == 71
-        assert "market-weekly-review" in names
+        assert len(items) == 68
         assert "agent-plan-calibration" in names
-        assert "agent-plan-preopen" in names
-        assert "memory-consolidation" in names
         assert "fed-watch" in names
         assert "hk-stock-list" in names
         assert "hk-kline" in names

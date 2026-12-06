@@ -46,8 +46,6 @@ function plan(overrides: Partial<ApiTradingAgentPlan> = {}): ApiTradingAgentPlan
     version: 1,
     triggeredClOrdId: null,
     invalidReason: null,
-    thesisId: null,
-    validUntil: null,
     ...overrides,
   }
 }

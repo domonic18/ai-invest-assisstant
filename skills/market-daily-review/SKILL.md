@@ -1,7 +1,7 @@
 ---
 name: market-daily-review
 description: 大盘每日复盘综述：工具化获取大盘概览、指数技术面预计算指标、重点要闻、涨停连板天梯、板块资金流向与板块异动、散户社交情绪，产出跨分区相互印证的结构化收盘复盘。复盘页触发生成与每日定时任务（market_daily_review_1835）均通过本 Skill 执行。
-allowed-tools: get_market_memory, get_market_overview, get_auction_summary, get_limit_up_ladder, get_index_technical, get_sector_overview, get_important_news, get_social_sentiment, get_sector_anomaly, get_trade_calendar, collect_market_data, persist_market_review, search_knowledge_base
+allowed-tools: get_market_overview, get_limit_up_ladder, get_index_technical, get_sector_overview, get_important_news, get_social_sentiment, get_sector_anomaly, get_trade_calendar, collect_market_data, persist_market_review, search_knowledge_base
 ---
 
 # 大盘每日复盘
@@ -45,9 +45,7 @@ allowed-tools: get_market_memory, get_market_overview, get_auction_summary, get_
 
 ## 可用工具
 执行器路径固定注入前七个取数工具与 `search_knowledge_base`；后三个仅助手对话路径可用。
-- `get_market_memory()`: 市场阶段定位与历史经验——当前市场阶段（phase/表述/已存续天数/转移条件）、最近一次日度核对结论、市场洞察域记忆（已转正的规律性结论）、近 30 日预测分类型命中率摘要。
 - `get_market_overview(trade_date)`: 四大指数行情（名称、点位、涨跌幅）+ 全市场统计——两市成交额（含环比）、上涨/下跌/平盘家数、涨停/跌停家数、情绪温度（分值与标签）、涨停比、连板率、炸板率。
-- `get_auction_summary(days)`: 指数集合竞价成交额趋势（近 N 日，单位亿元）——开盘前资金活跃度；量能分析须结合竞价量能识别「竞价地量/爆量」（当日竞价额显著低于/高于近 5 日均值）。
 - `get_limit_up_ladder(trade_date)`: 涨停池与连板天梯——涨停总数、首板/连板家数、最高连板数、≥2 板连板梯队（个股代码/名称、连板数、所属行业）。
 - `get_index_technical(trade_date)`: 五标的（沪指/创业板/科创50/沪深300ETF/富时A50）预计算技术面文本——日 K/周 K 形态、关键位、趋势概要（通道归属与拐点信号）、新低/地量/放量判断、分时量能结构；必须直接引用，禁止自行估算。
 - `get_sector_overview(trade_date)`: 行业板块概览——涨跌幅热力图、主力净流入 TOP5 与净流出 TOP5（含金额与领涨股）、领涨板块（涨跌幅、涨停家数、代表个股）。
@@ -61,13 +59,13 @@ allowed-tools: get_market_memory, get_market_overview, get_auction_summary, get_
 
 ## 分析流程
 
-### 步骤 0：市场记忆与交易日确认
-先调用 `get_market_memory()` 获取市场阶段定位（当前 regime、转移条件、历史命中经验）：技术面与操作策略分区的趋势判断须与当前市场阶段互证——结论一致时强化表述，背离时在分区中显式指出。随后助手对话路径调用 `get_trade_calendar` 获取最近交易日；独立执行器路径直接使用任务指令给定的 trade_date。取数后若发现数据日期早于最近交易日，说明当日数据尚未采集完成：在综述分区开头披露「最近交易日应为 X，数据截至 Y」，随后以实际数据日期 Y 完成分析，不得把 Y 表述为最近交易日。
+### 步骤 0：交易日确认
+助手对话路径先调用 `get_trade_calendar` 获取最近交易日；独立执行器路径直接使用任务指令给定的 trade_date。取数后若发现数据日期早于最近交易日，说明当日数据尚未采集完成：在综述分区开头披露「最近交易日应为 X，数据截至 Y」，随后以实际数据日期 Y 完成分析，不得把 Y 表述为最近交易日。
 
 数据缺失自愈（仅助手对话路径）：任一取数步骤返回空数据或数据日期滞后时，调用 `collect_market_data(trade_date)` 派发补采任务（个股日 K 缺失时传 `symbols`），补采异步执行——涨停池/成交额约 1 分钟、板块资金流约 10 分钟，须等待后重新调用查询工具验证；重试后仍缺失时在相应分区如实披露，不得编造。
 
 ### 步骤 1：大盘概览（供综述分区）
-调用 `get_market_overview()` 获取：四大指数点位与涨跌幅、两市成交额及环比、上涨/下跌/平盘家数、涨停/跌停家数、情绪温度（分值与标签）、涨停比、连板率、炸板率；调用 `get_auction_summary()` 获取竞价成交额趋势，在量能表述中结合竞价地量/爆量信号（如「竞价地量 + 全天放量」的资金节奏含义）。
+调用 `get_market_overview()` 获取：四大指数点位与涨跌幅、两市成交额及环比、上涨/下跌/平盘家数、涨停/跌停家数、情绪温度（分值与标签）、涨停比、连板率、炸板率。
 
 ### 步骤 2：技术面（供技术面分析分区）
 调用 `get_index_technical()` 获取五标的预计算指标文本（日 K/周 K 形态、关键位、趋势概要、新低/地量/放量、分时量能结构），逐标的直接引用其结论（含「趋势概要」行的通道归属与拐点信号），禁止自行估算。

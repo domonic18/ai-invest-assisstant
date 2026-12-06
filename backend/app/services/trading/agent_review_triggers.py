@@ -13,13 +13,12 @@ Agent 对话路径直调 ``generate_review``（工具内 await，事件回写）
 """
 
 from datetime import date
-from typing import Any
+from typing import Any, Literal
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.collector_log import CollectorLog
 from app.services.trading.agent_review_content import REVIEW_SKILL_ID
-from app.services.trading.agent_review_periods import ReviewScope
 
 #: 复盘任务类型名（TASK_SPECS 键，定时与按需共用；与落库 skill_id 同名）
 REVIEW_TASK_NAME = REVIEW_SKILL_ID
@@ -31,7 +30,7 @@ async def enqueue_review_generation(
     *,
     period: str | None = None,
     trade_date: date | None = None,
-    scope: ReviewScope = "current",
+    scope: Literal["current", "previous"] = "current",
     start_date: date | None = None,
     end_date: date | None = None,
     regenerate: bool = False,

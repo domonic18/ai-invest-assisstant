@@ -26,13 +26,10 @@ from app.schemas.market import (
     LimitUpIntradayResponse,
     LimitUpResponse,
     MarketCollectRequest,
-    MarketRegimeResponse,
     MarketReviewDatesResponse,
     MarketReviewResponse,
     MarketReviewUpdateRequest,
     MarketStatsResponse,
-    PredictionLedgerItem,
-    PredictionLedgerResponse,
     SectorOverviewResponse,
     SectorQuoteResponse,
     TurnoverCompareResponse,
@@ -45,9 +42,7 @@ from app.services.market import (
     hk_review_service,
     market_service,
     sector_quote_service,
-    trade_calendar_service,
 )
-from app.services.trading import market_regime, prediction_ledger
 from app.services.user import UserService
 
 router = APIRouter()
@@ -265,54 +260,3 @@ async def collect_trade_date(
     受数据源限流约束约需 10 分钟。涨跌家数为盘中快照，无法补采。
     """
     return await market_service.backfill_trade_date(session, data.trade_date)
-
-
-@router.get("/regime", response_model=MarketRegimeResponse)
-async def get_market_regime(
-    session: Annotated[AsyncSession, Depends(get_db)],
-) -> MarketRegimeResponse:
-    """市场阶段评估：当前 regime、近期演化链与最近一次日度核对结论（复盘页可读）。"""
-    anchor = await trade_calendar_service.resolve_latest_trade_date(session)
-    data = await market_regime.regime_overview(session, anchor_date=anchor)
-    return MarketRegimeResponse(**data)
-
-
-@router.get("/predictions", response_model=PredictionLedgerResponse)
-async def get_prediction_ledger(
-    session: Annotated[AsyncSession, Depends(get_db)],
-    start_date: date | None = None,
-    end_date: date | None = None,
-    status: Annotated[str | None, Query()] = None,
-    limit: Annotated[int, Query(ge=1, le=200)] = 50,
-    offset: Annotated[int, Query(ge=0)] = 0,
-) -> PredictionLedgerResponse:
-    """预测台账：分页明细 + 近 30 日分类型滚动命中率摘要（复盘页可读）。"""
-    rows = await prediction_ledger.list_ledger(
-        session,
-        start_date=start_date,
-        end_date=end_date,
-        status=status,
-        limit=limit,
-        offset=offset,
-    )
-    total = await prediction_ledger.count_ledger(
-        session, start_date=start_date, end_date=end_date, status=status
-    )
-    hit_summary = await prediction_ledger.hit_rate_by_category(session)
-    return PredictionLedgerResponse(
-        items=[
-            PredictionLedgerItem(
-                id=row.id,
-                trade_date=row.trade_date,
-                category=row.category,
-                prediction=row.prediction,
-                verify_date=row.verify_date,
-                status=row.status,
-                verdict=row.verdict,
-                actual_outcome=row.actual_outcome,
-            )
-            for row in rows
-        ],
-        total=total,
-        hit_rate_summary=hit_summary,
-    )

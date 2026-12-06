@@ -178,19 +178,7 @@ class TestSinaStockListCollector:
             patch("akshare.stock_info_sh_name_code", side_effect=_sh),
             patch("akshare.stock_info_sz_name_code", return_value=pd.DataFrame()),
             patch("akshare.stock_info_bj_name_code", return_value=pd.DataFrame()),
-            # SW 三级列表都在 try 外按列取值，空表须带列名，否则 KeyError
-            patch(
-                "akshare.sw_index_first_info",
-                return_value=pd.DataFrame(columns=["行业代码", "行业名称"]),
-            ),
-            patch(
-                "akshare.sw_index_second_info",
-                return_value=pd.DataFrame(columns=["行业代码", "行业名称", "上级行业"]),
-            ),
-            patch(
-                "akshare.sw_index_third_info",
-                return_value=pd.DataFrame(columns=["行业代码", "行业名称", "上级行业"]),
-            ),
+            patch("akshare.sw_index_first_info", return_value=pd.DataFrame()),
         ):
             raw = await collector.collect()
 
@@ -211,8 +199,6 @@ class TestSinaStockListCollector:
             patch("akshare.stock_info_sz_name_code", side_effect=RuntimeError("boom")),
             patch("akshare.stock_info_bj_name_code", side_effect=RuntimeError("boom")),
             patch("akshare.sw_index_first_info", side_effect=RuntimeError("boom")),
-            patch("akshare.sw_index_second_info", side_effect=RuntimeError("boom")),
-            patch("akshare.sw_index_third_info", side_effect=RuntimeError("boom")),
         ):
             raw = await collector.collect()
 

@@ -241,14 +241,9 @@ export interface ApiTradingAgentDates {
   reviewDates: Partial<Record<TradingReviewPeriod, string[]>>
 }
 
-/**
- * 计划状态机（active → triggered → executed / failed / expired / cancelled / invalid）。
- * pending：带 thesis_id 或 max_wait_days 的计划尾盘未触发转入跨日等待，可跨日至
- * valid_until（方案 #11 §6.2/§13），pending 仍可被盘中 tick 触发。
- */
+/** 计划状态机（active → triggered → executed / failed / expired / cancelled / invalid）。 */
 export type TradingAgentPlanStatus =
   | 'active'
-  | 'pending'
   | 'triggered'
   | 'executed'
   | 'failed'
@@ -278,15 +273,8 @@ export interface ApiTradingAgentPlan {
   /** 计划版本号：盘中校准 adjust 生效即自增（§11.5）。 */
   version: number
   triggeredClOrdId: string | null
-  /**
-   * status='invalid' 时的死单原因；pending 计划被收口为 expired 时为
-   * 跨日超期/关联主张失效说明。
-   */
+  /** status='invalid' 时的死单原因（首 tick 计划体检判定的结构性脱锚）。 */
   invalidReason: string | null
-  /** 意图挂载：所属 thesis（跨日等待中的 pending 计划多有挂载）。 */
-  thesisId: number | null
-  /** 跨日等待截止日（pending 计划超此日未触发 → expired）。 */
-  validUntil: string | null
 }
 
 /** 盘中校准修正单动作（§11.5）。 */
@@ -410,23 +398,14 @@ export interface ApiTradingAgentObservationPage {
 /** agent 记忆类型（discipline 纪律 / method 方法 / lesson 教训）。 */
 export type AgentMemoryType = 'discipline' | 'method' | 'lesson'
 
-/** agent 记忆域（方案 #11 §4.2）：trading_discipline 交易纪律 / market_insight 市场洞察。 */
-export type AgentMemoryDomain = 'trading_discipline' | 'market_insight'
-
-/**
- * agent 记忆条目（admin GET /trading-agent/memories；active 条目注入每日计划 prompt）。
- * candidate：市场洞察候选（待转正，周度整理评估后转正或丢弃，不参与每日注入）。
- */
+/** agent 记忆条目（admin GET /trading-agent/memories；active 条目注入每日计划 prompt）。 */
 export interface ApiAgentMemory {
   id: number
   memType: AgentMemoryType
   title: string
   body: string
   source: 'auto' | 'manual'
-  status: 'active' | 'archived' | 'candidate'
-  domain: AgentMemoryDomain
-  /** status='archived' 时的停用原因（周度整理自动判定或人工填写）。 */
-  archivedReason: string | null
+  status: 'active' | 'archived'
   sourceResultId: number | null
   createdAt: string
   updatedAt: string

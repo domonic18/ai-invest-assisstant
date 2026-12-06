@@ -21,10 +21,6 @@ class CollectorTaskRunRequest(CamelModel):
     report_types: list[str] | None = Field(None, max_length=20)
     report_date: str | None = Field(None, max_length=20)
     trade_date: str | None = Field(None, max_length=20)
-    force: bool | None = Field(
-        None,
-        description="手动强制通道（如 market-weekly-review 非周期末重判），仅声明的任务接受",
-    )
 
 
 class CollectorTaskChannelItem(CamelModel):

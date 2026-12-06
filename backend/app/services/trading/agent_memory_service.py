@@ -7,7 +7,7 @@
 查询按 agent_key 维度过滤。
 """
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -102,60 +102,6 @@ async def sediment_experiences(
         set_={
             "body": insert_stmt.excluded.body,
             "mem_type": insert_stmt.excluded.mem_type,
-            "source_result_id": insert_stmt.excluded.source_result_id,
-            "updated_at": func.now(),
-        },
-    )
-    result = await session.execute(stmt)
-    return int(getattr(result, "rowcount", 0) or 0)
-
-
-async def sediment_market_insights(
-    session: AsyncSession,
-    *,
-    insights: list[dict[str, Any]],
-    source_result_id: int | None,
-) -> int:
-    """大盘复盘的市场洞察候选沉淀（方案 #11 §5.4，agent_key='market-review'）。
-
-    与 ``sediment_experiences`` 同一幂等模式（partial unique
-    ``(agent_key, title) WHERE source='auto'``，冲突刷 body 不动 status），
-    差异：domain='market_insight'、status='candidate'（待转正，19:15/周五
-    整理评估，不参与每日计划注入——防自我强化偏见闭环）。不 commit，
-    由调用方与登记流程同一事务提交。
-
-    Args:
-        insights: ``{"title": str, "body": str, "mem_type": str}`` 字典列表。
-        source_result_id: 产出复盘行 id（evidence_ref 溯源）。
-
-    Returns:
-        受影响行数。
-    """
-    rows = [
-        {
-            "agent_key": "market-review",
-            "mem_type": (item.get("mem_type") or "method")[:16],
-            "title": (item.get("title") or "").strip()[:128],
-            "body": item.get("body") or "",
-            "source": "auto",
-            "status": "candidate",
-            "domain": "market_insight",
-            "evidence_ref": {"review_ref": source_result_id},
-            "source_result_id": source_result_id,
-        }
-        for item in insights
-        if (item.get("title") or "").strip() and (item.get("body") or "").strip()
-    ]
-    if not rows:
-        return 0
-    insert_stmt = pg_insert(AgentMemory).values(rows)
-    stmt = insert_stmt.on_conflict_do_update(
-        index_elements=[AgentMemory.agent_key, AgentMemory.title],
-        index_where=AgentMemory.source == "auto",
-        set_={
-            "body": insert_stmt.excluded.body,
-            "mem_type": insert_stmt.excluded.mem_type,
-            "evidence_ref": insert_stmt.excluded.evidence_ref,
             "source_result_id": insert_stmt.excluded.source_result_id,
             "updated_at": func.now(),
         },

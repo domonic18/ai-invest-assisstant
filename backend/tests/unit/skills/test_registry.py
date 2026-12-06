@@ -58,7 +58,6 @@ class TestRegistryIntegrity:
         """skill_id → scenario 映射钉死，防 DB 同步与广场 Tab 漂移。"""
         expected = {
             "market-daily-review": "market",
-            "market-weekly-review": "market",
             "limit-up-review": "market",
             "anomaly-attribution": "market",
             "hotspot-detection": "market",

@@ -15,7 +15,7 @@ import pytest
 from app.models.agent_run import AgentRun, AgentRunStep
 from app.services.trading.agent_run_recorder import AgentRunRecorder
 
-_SESSION_TARGET = "app.services.trading.agent_run_recorder.get_session_factory"
+_SESSION_TARGET = "app.services.trading.agent_run_recorder.AsyncSessionLocal"
 
 
 class FakeSession:
@@ -66,7 +66,7 @@ class TestAgentRunRecorder:
     @pytest.mark.asyncio
     async def test_start_persists_running_row_and_backfills_run_id(self) -> None:
         factory = _SessionFactory()
-        with patch(_SESSION_TARGET, lambda: factory):
+        with patch(_SESSION_TARGET, factory):
             rec = AgentRunRecorder(
                 agent_key="short-line",
                 kind="plan",
@@ -107,7 +107,7 @@ class TestAgentRunRecorder:
     @pytest.mark.asyncio
     async def test_step_records_success_with_payload_and_seq(self) -> None:
         factory = _SessionFactory()
-        with patch(_SESSION_TARGET, lambda: factory):
+        with patch(_SESSION_TARGET, factory):
             rec = AgentRunRecorder(agent_key="short-line", kind="plan")
             await rec.start()
             async with rec.step(
@@ -131,7 +131,7 @@ class TestAgentRunRecorder:
     async def test_step_payload_with_decimal_is_json_safe(self) -> None:
         """复盘窗口 payload 含 Decimal 金额：落库前转字符串，JSONB 不炸。"""
         factory = _SessionFactory()
-        with patch(_SESSION_TARGET, lambda: factory):
+        with patch(_SESSION_TARGET, factory):
             rec = AgentRunRecorder(agent_key="short-line", kind="review")
             await rec.start()
             async with rec.step(
@@ -155,7 +155,7 @@ class TestAgentRunRecorder:
     @pytest.mark.asyncio
     async def test_step_body_error_marks_failed_and_reraises(self) -> None:
         factory = _SessionFactory()
-        with patch(_SESSION_TARGET, lambda: factory):
+        with patch(_SESSION_TARGET, factory):
             rec = AgentRunRecorder(agent_key="short-line", kind="plan")
             await rec.start()
             with pytest.raises(ValueError, match="boom"):
@@ -174,7 +174,7 @@ class TestAgentRunRecorder:
         def _boom() -> dict[str, Any]:
             raise KeyError("undefined_local")
 
-        with patch(_SESSION_TARGET, lambda: factory):
+        with patch(_SESSION_TARGET, factory):
             rec = AgentRunRecorder(agent_key="short-line", kind="plan")
             await rec.start()
             async with rec.step("llm", "LLM 结构化生成", payload_builder=_boom):
@@ -188,7 +188,7 @@ class TestAgentRunRecorder:
     async def test_truncates_segments_at_8kb_and_prompt_at_64kb(self) -> None:
         """普通段 8KB 上限；prompt/output 大文本段放大到 64KB（均带截断标记）。"""
         factory = _SessionFactory()
-        with patch(_SESSION_TARGET, lambda: factory):
+        with patch(_SESSION_TARGET, factory):
             rec = AgentRunRecorder(agent_key="short-line", kind="plan")
             await rec.start()
             big_note = "x" * 20000
@@ -212,7 +212,7 @@ class TestAgentRunRecorder:
     @pytest.mark.asyncio
     async def test_finish_writes_status_summary_and_duration(self) -> None:
         factory = _SessionFactory()
-        with patch(_SESSION_TARGET, lambda: factory):
+        with patch(_SESSION_TARGET, factory):
             rec = AgentRunRecorder(agent_key="short-line", kind="review", period="day")
             await rec.start()
             await rec.finish(
@@ -240,7 +240,7 @@ class TestAgentRunRecorder:
         """收口写库失败只告警：观测永不拖垮业务。"""
         factory = _SessionFactory()
         factory.fail_execute = True
-        with patch(_SESSION_TARGET, lambda: factory):
+        with patch(_SESSION_TARGET, factory):
             rec = AgentRunRecorder(agent_key="short-line", kind="plan")
             await rec.start()
             await rec.finish("success", summary={})

@@ -50,7 +50,7 @@ from app.services.trading import (
     agent_review_service,
     agent_review_triggers,
 )
-from app.services.trading.agent_review_periods import REVIEW_PERIODS, ReviewPeriod, ReviewScope
+from app.services.trading.agent_review_periods import REVIEW_PERIODS
 
 router = APIRouter(
     prefix="/trading-agent",
@@ -66,8 +66,11 @@ async def list_trading_agents(
     return await agent_overview_service.get_overview(session)
 
 
-@router.get("/prompt-templates", response_model=list[TradingAgentPromptTemplate])
-async def list_trading_agent_prompt_templates() -> list[TradingAgentPromptTemplate]:
+@router.get(
+    "/prompt-templates", response_model=list[TradingAgentPromptTemplate]
+)
+async def list_trading_agent_prompt_templates(
+) -> list[TradingAgentPromptTemplate]:
     """可用会话人设模板（prompts/agents/trading_agent_*.yaml 扫描，新建 Agent 下拉）。"""
     return agent_registry.list_prompt_templates()
 
@@ -148,11 +151,13 @@ async def update_trading_agent_config(
 async def get_trading_agent_review(
     agent_key: str,
     session: Annotated[AsyncSession, Depends(get_db)],
-    period: ReviewPeriod | None = Query(
+    period: Literal["day", "week", "month", "quarter", "half_year", "year"] | None = Query(
         None, description="复盘周期（纯自定义区间可省略，由后端按跨度映射）"
     ),
     trade_date: date | None = Query(None, description="基准交易日（缺省取该周期最新一条）"),
-    scope: ReviewScope = Query("current", description="current=本期 / previous=上一完整周期"),
+    scope: Literal["current", "previous"] = Query(
+        "current", description="current=本期 / previous=上一完整周期"
+    ),
     start_date: date | None = Query(None, description="自定义区间开始日"),
     end_date: date | None = Query(None, description="自定义区间结束日"),
 ) -> TradingAgentReviewResponse:
@@ -173,10 +178,14 @@ async def get_trading_agent_review(
             window_text = f"{start_date.isoformat()} 至 {end_date.isoformat()}"
         else:
             window_text = (
-                f"{trade_date.isoformat()} 的 {period}" if trade_date else f"最新 {period}"
+                f"{trade_date.isoformat()} 的 {period}"
+                if trade_date
+                else f"最新 {period}"
             )
             window_text += "（上期）" if scope == "previous" else ""
-        raise agent_review_service.TradingReviewNotFoundError(f"{window_text} 复盘尚未生成")
+        raise agent_review_service.TradingReviewNotFoundError(
+            f"{window_text} 复盘尚未生成"
+        )
     return TradingAgentReviewResponse.model_validate(content.model_dump(mode="json"))
 
 
@@ -205,7 +214,9 @@ async def generate_trading_agent_review(
         end_date=data.end_date,
         regenerate=data.regenerate,
     )
-    return TradingAgentReviewGenerateResponse(log_id=log.id, celery_task_id=log.celery_task_id)
+    return TradingAgentReviewGenerateResponse(
+        log_id=log.id, celery_task_id=log.celery_task_id
+    )
 
 
 @router.post(
@@ -258,7 +269,9 @@ async def get_trading_agent_dates(
     return TradingAgentDatesResponse(
         plan_dates=sorted({*plan_dates, *stand_aside}),
         review_dates={
-            period: await agent_review_service.list_review_dates(session, agent_key, period=period)
+            period: await agent_review_service.list_review_dates(
+                session, agent_key, period=period
+            )
             for period in REVIEW_PERIODS
         },
     )
@@ -277,8 +290,12 @@ async def list_trading_agent_plans(
     供空态引导跳转；``standAsideReason`` 非空表示当日已生成但空仓观望；
     ``amendments`` 为当日盘中校准修正单（计划卡校准历史，§11.5）。
     """
-    resolved = trade_date or await agent_plan_ops.resolve_default_plan_date(session, agent_key)
-    content = await agent_plan_service.load_plan_content_for_date(session, agent_key, resolved)
+    resolved = trade_date or await agent_plan_ops.resolve_default_plan_date(
+        session, agent_key
+    )
+    content = await agent_plan_service.load_plan_content_for_date(
+        session, agent_key, resolved
+    )
     return TradingAgentPlansResponse(
         trade_date=resolved,
         next_trade_date=await trade_calendar_service.next_trading_day(session, resolved),
@@ -293,14 +310,18 @@ async def list_trading_agent_plans(
     )
 
 
-@router.get("/{agent_key}/observations", response_model=TradingAgentObservationPage)
+@router.get(
+    "/{agent_key}/observations", response_model=TradingAgentObservationPage
+)
 async def list_trading_agent_observations(
     agent_key: str,
     session: Annotated[AsyncSession, Depends(get_db)],
     trade_date: date | None = Query(
         None, description="交易日（缺省取最近有观测日；无观测回退当日）"
     ),
-    significant: bool = Query(True, description="仅显著事件（L0 非无动作或存在抑制原因）"),
+    significant: bool = Query(
+        True, description="仅显著事件（L0 非无动作或存在抑制原因）"
+    ),
     page: int = Query(DEFAULT_PAGE, ge=1),
     page_size: int = Query(DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE),
 ) -> TradingAgentObservationPage:
@@ -315,7 +336,9 @@ async def list_trading_agent_observations(
     )
 
 
-@router.post("/{agent_key}/plans/{plan_id}/cancel", response_model=TradingAgentPlanResponse)
+@router.post(
+    "/{agent_key}/plans/{plan_id}/cancel", response_model=TradingAgentPlanResponse
+)
 async def cancel_trading_agent_plan(
     agent_key: str,
     plan_id: int,
@@ -342,14 +365,18 @@ async def get_trading_agent_selections(
     )
 
 
-@router.delete("/{agent_key}/selections/{selection_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete(
+    "/{agent_key}/selections/{selection_id}", status_code=status.HTTP_204_NO_CONTENT
+)
 async def remove_trading_agent_selection(
     agent_key: str,
     selection_id: int,
     session: Annotated[AsyncSession, Depends(get_db)],
 ) -> None:
     """人工移出 agent 选股（按 Agent 生效：当日清单移除，次日不重复选入）。"""
-    await agent_plan_ops.remove_selection_manual(session, agent_key, selection_id=selection_id)
+    await agent_plan_ops.remove_selection_manual(
+        session, agent_key, selection_id=selection_id
+    )
 
 
 @router.get("/{agent_key}/memories", response_model=list[AgentMemoryResponse])
@@ -401,7 +428,9 @@ async def update_trading_agent_memory(
     return AgentMemoryResponse.model_validate(row)
 
 
-@router.delete("/{agent_key}/memories/{memory_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete(
+    "/{agent_key}/memories/{memory_id}", status_code=status.HTTP_204_NO_CONTENT
+)
 async def delete_trading_agent_memory(
     agent_key: str,
     memory_id: int,
@@ -411,7 +440,9 @@ async def delete_trading_agent_memory(
     await agent_memory_service.delete_memory(session, agent_key, memory_id=memory_id)
 
 
-@router.put("/{agent_key}/memories/{memory_id}/status", response_model=AgentMemoryResponse)
+@router.put(
+    "/{agent_key}/memories/{memory_id}/status", response_model=AgentMemoryResponse
+)
 async def update_trading_agent_memory_status(
     agent_key: str,
     memory_id: int,
