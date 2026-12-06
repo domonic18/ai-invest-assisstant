@@ -24,6 +24,7 @@ from app.models.market_trade_calendar import MarketTradeCalendar
 
 #: 复盘周期（六档；日/周/月为既有能力，季/半年/年为 B2 新增）
 ReviewPeriod = Literal["day", "week", "month", "quarter", "half_year", "year"]
+ReviewScope = Literal["current", "previous"]
 
 #: Literal 运行时不可迭代：白名单单独维护（API 入参 / 注册表校验用）
 REVIEW_PERIODS: tuple[ReviewPeriod, ...] = (
@@ -181,9 +182,7 @@ def _weekdays(start: date, end: date) -> list[date]:
     return days
 
 
-async def list_trading_days(
-    session: AsyncSession, start: date, end: date
-) -> list[date]:
+async def list_trading_days(session: AsyncSession, start: date, end: date) -> list[date]:
     """区间内交易日（升序）。
 
     日历行权威；整个区间无任何日历行（未覆盖）时按工作日近似，与
@@ -194,9 +193,7 @@ async def list_trading_days(
         return []
     rows = (
         await session.execute(
-            select(
-                MarketTradeCalendar.calendar_date, MarketTradeCalendar.is_trading
-            )
+            select(MarketTradeCalendar.calendar_date, MarketTradeCalendar.is_trading)
             .where(
                 MarketTradeCalendar.market == _MARKET,
                 MarketTradeCalendar.calendar_date.between(start, end),
@@ -249,9 +246,7 @@ async def resolve_previous_window(
         from app.services.market import trade_calendar_service
 
         candidate = trade_date - timedelta(days=1)
-        previous = await trade_calendar_service.resolve_trade_date_on_or_before(
-            session, candidate
-        )
+        previous = await trade_calendar_service.resolve_trade_date_on_or_before(session, candidate)
         return _build_window(period, candidate, candidate, [previous])
 
     requested_start, requested_end = previous_period_bounds(period, trade_date)
@@ -259,15 +254,11 @@ async def resolve_previous_window(
     return _build_window(period, requested_start, requested_end, days)
 
 
-async def resolve_custom_window(
-    session: AsyncSession, start: date, end: date
-) -> ReviewWindow:
+async def resolve_custom_window(session: AsyncSession, start: date, end: date) -> ReviewWindow:
     """自定义区间窗口：映射报告框架 + 收边到交易日（§4.3）。"""
     mapping = map_custom_range(start, end)
     days = await list_trading_days(session, start, end)
-    return _build_window(
-        mapping.period, start, end, days, warning=mapping.warning
-    )
+    return _build_window(mapping.period, start, end, days, warning=mapping.warning)
 
 
 async def resolve_explicit_window(
@@ -301,9 +292,7 @@ async def _next_trading_day(session: AsyncSession, day: date) -> date | None:
     return await next_trading_day(session, day)
 
 
-async def is_period_end(
-    session: AsyncSession, period: ReviewPeriod, day: date
-) -> bool:
+async def is_period_end(session: AsyncSession, period: ReviewPeriod, day: date) -> bool:
     """周期末判定：week/month 看下一交易日是否跨周/跨月；日与长周期恒为 True。"""
     if period == "week":
         return await is_last_trading_day_of_week(session, day)

@@ -110,6 +110,35 @@ class TestSinaKlineCollector:
         assert [item["stock_code"] for item in raw] == ["000037"]
 
     @pytest.mark.asyncio
+    async def test_collect_isolates_single_symbol_failure(self) -> None:
+        """单票源端异常（退市/解码错）只跳过该票，不废整批采集。"""
+        collector = SinaKlineCollector(
+            {"source": "sina", "data_type": "quote_kline_stock_daily"}
+        )
+        mock_df = pd.DataFrame(
+            [
+                {
+                    "date": "2026-10-23",
+                    "open": 10.5,
+                    "high": 11.0,
+                    "low": 10.2,
+                    "close": 10.8,
+                    "volume": 27233830,
+                }
+            ]
+        )
+
+        def fake_fetch(symbol: str) -> pd.DataFrame:
+            if symbol == "sz000037":
+                raise ValueError("No value to decode")
+            return mock_df
+
+        with patch("akshare.stock_zh_a_daily", side_effect=fake_fetch):
+            raw = await collector.collect(symbols=["000037", "600519"])
+
+        assert [item["stock_code"] for item in raw] == ["600519"]
+
+    @pytest.mark.asyncio
     async def test_minute_period_update_columns_exclude_daily_only_fields(self) -> None:
         collector = SinaKlineCollector(
             {"source": "sina", "data_type": "quote_kline_stock_minute", "period": "minute"}

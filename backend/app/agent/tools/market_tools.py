@@ -10,7 +10,7 @@ from pydantic import BaseModel
 
 from app.agent.tools.page_event import page_event
 from app.core.clock import now_cn
-from app.core.database import AsyncSessionLocal
+from app.core.database import get_session_factory
 from app.services.market import (
     auction_service,
     index_quotation_service,
@@ -105,7 +105,7 @@ async def get_sector_fund_flow(
         top: 返回板块数，默认 10。
     """
     days = max(1, min(days, SECTOR_MAX_DAYS))
-    async with AsyncSessionLocal() as session:
+    async with get_session_factory()() as session:
         response = await sector_fund_flow_service.get_sector_flow_trend(
             session, sector_type, days
         )
@@ -132,7 +132,7 @@ async def get_market_overview(
         except ValueError:
             return {"error": "trade_date 须为 YYYY-MM-DD 格式"}
 
-    async with AsyncSessionLocal() as session:
+    async with get_session_factory()() as session:
         stats = await market_stats_svc.get_market_stats(session, resolved)
         quotes = await index_quotation_service.get_index_quotes(session, resolved)
 
@@ -152,7 +152,7 @@ async def get_auction_summary(days: int = 5) -> dict[str, Any]:
         days: 最近交易日数，1-30，默认 5。
     """
     days = max(1, min(days, AUCTION_MAX_DAYS))
-    async with AsyncSessionLocal() as session:
+    async with get_session_factory()() as session:
         response = await auction_service.get_index_auction_trend(session, days=days)
 
     dates = [d.isoformat() for d in response.dates]
@@ -168,6 +168,72 @@ async def get_auction_summary(days: int = 5) -> dict[str, Any]:
     return {"dates": dates, "series": series}
 
 
+_MARKET_INSIGHT_TOP_N = 10
+
+
+@tool
+async def get_market_memory() -> dict[str, Any]:
+    """获取市场阶段定位与历史经验（复盘分析必先调用）。
+
+    返回：当前市场阶段（phase/表述/已存续天数/转移条件）、最近一次日度核对结论、
+    市场洞察域记忆（已转正的规律性结论）、近 30 日预测分类型命中率摘要。
+    """
+    from sqlalchemy import select
+
+    from app.models.agent_trading import AgentMemory
+    from app.services.trading import market_regime, prediction_ledger
+
+    today = now_cn().date()
+    async with get_session_factory()() as session:
+        regime = await market_regime.current_regime(session)
+        regime_payload: dict[str, Any] | None = None
+        if regime is not None:
+            regime_payload = {
+                "phase": regime.phase,
+                "phase_label": regime.phase_label,
+                "started_at": regime.started_at.isoformat(),
+                "days_held": (today - regime.started_at).days,
+                "transfer_conditions": regime.transfer_conditions,
+                "confidence": (
+                    float(regime.confidence) if regime.confidence is not None else None
+                ),
+            }
+
+        insight_rows = list(
+            (
+                await session.execute(
+                    select(AgentMemory)
+                    .where(
+                        AgentMemory.agent_key == "market-review",
+                        AgentMemory.domain == "market_insight",
+                        AgentMemory.status == "active",
+                    )
+                    .order_by(AgentMemory.updated_at.desc())
+                    .limit(_MARKET_INSIGHT_TOP_N)
+                )
+            ).scalars().all()
+        )
+        insights = [
+            {"title": r.title, "body": r.body, "mem_type": r.mem_type}
+            for r in insight_rows
+        ]
+
+        latest_check: dict[str, Any] | None = None
+        if regime is not None:
+            latest_check = await market_regime.latest_daily_check(
+                session,
+                trade_date=await trade_calendar_service.resolve_latest_trade_date(session),
+            )
+        hit_rate = await prediction_ledger.hit_rate_by_category(session, lookback_days=30)
+
+    return {
+        "regime": regime_payload,
+        "latest_daily_check": latest_check,
+        "market_insights": insights,
+        "prediction_hit_rate_30d": hit_rate,
+    }
+
+
 @tool
 async def get_trade_calendar() -> dict[str, Any]:
     """获取当前北京时间与 A 股交易日信息：今天日期、今天是否交易日、最近（含今日）交易日。
@@ -176,7 +242,7 @@ async def get_trade_calendar() -> dict[str, Any]:
     再与查到的数据日期对照；数据日期早于最近交易日时须向用户如实披露滞后。
     """
     now = now_cn()
-    async with AsyncSessionLocal() as session:
+    async with get_session_factory()() as session:
         latest = await trade_calendar_service.resolve_latest_trade_date(session)
         today_is_trading = await trade_calendar_service.is_trading_day(
             session, now.date()
@@ -206,7 +272,7 @@ async def get_sector_overview(
     if error:
         return {"error": error}
 
-    async with AsyncSessionLocal() as session:
+    async with get_session_factory()() as session:
         response = await sector_service.get_sector_overview(session, resolved)
 
     return {
@@ -235,7 +301,7 @@ async def get_limit_up_ladder(
     if error:
         return {"error": error}
 
-    async with AsyncSessionLocal() as session:
+    async with get_session_factory()() as session:
         response = await limit_pool_service.get_limit_up(session, resolved)
 
     return {
@@ -276,7 +342,7 @@ async def get_limit_up_pool(
     if error:
         return {"error": error}
 
-    async with AsyncSessionLocal() as session:
+    async with get_session_factory()() as session:
         response = await limit_pool_service.get_limit_up(session, resolved)
 
     return {
@@ -303,7 +369,7 @@ async def get_index_technical(
     if error:
         return {"error": error}
 
-    async with AsyncSessionLocal() as session:
+    async with get_session_factory()() as session:
         resolved_date = (
             resolved
             if resolved is not None
@@ -349,7 +415,7 @@ async def persist_market_review(
     if gaps:
         sections = apply_sentinels(sections, gaps)
 
-    async with AsyncSessionLocal() as session:
+    async with get_session_factory()() as session:
         cfg = await resolve_task_llm(session, "market_daily_review")
         response = await market_review_generator.persist_market_review_result(
             session,
@@ -407,7 +473,7 @@ async def persist_limit_up_attribution(
         return {"error": error}
     assert resolved is not None
 
-    async with AsyncSessionLocal() as session:
+    async with get_session_factory()() as session:
         if not await trade_calendar_service.is_trading_day(session, resolved):
             return {"error": f"{resolved.isoformat()} 不是交易日，涨停归因只对交易日有效"}
 
@@ -468,7 +534,7 @@ async def collect_market_data(
     assert resolved is not None
 
     try:
-        async with AsyncSessionLocal() as session:
+        async with get_session_factory()() as session:
             results = await market_dispatch_service.collect_market_data(
                 session, resolved, symbols
             )
@@ -520,7 +586,7 @@ async def get_kline_drawings(
         return {"error": "target_code 不能为空"}
 
     user_id = int(config.get("configurable", {}).get("user_id", 0))
-    async with AsyncSessionLocal() as session:
+    async with get_session_factory()() as session:
         service = kline_drawing_service.KlineDrawingService(session)
         response = await service.list_drawings(
             user_id, target_type, target_code.strip()

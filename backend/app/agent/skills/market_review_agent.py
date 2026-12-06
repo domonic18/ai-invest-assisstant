@@ -57,9 +57,11 @@ async def run_skill(
     from deepagents import create_deep_agent
 
     from app.agent.tools import (
+        get_auction_summary,
         get_important_news,
         get_index_technical,
         get_limit_up_ladder,
+        get_market_memory,
         get_market_overview,
         get_sector_anomaly,
         get_sector_overview,
@@ -72,11 +74,19 @@ async def run_skill(
         section_instructions=render_section_instructions(prompt_config.sections),
     )
 
+    system_prompt_holder: dict[str, str] = {}
+
     async def _run(cfg: ResolvedLLMConfig) -> tuple[dict[str, str], int]:
+        system_prompt = (
+            f"{prompt_config.system_prompt.strip()}\n\n"
+            f"{load_skill_instructions(SKILL_ID)}\n\n{load_skill_methodology(SKILL_ID)}"
+        )
         agent = create_deep_agent(
             model=build_langchain_model(cfg),
             tools=[
+                get_market_memory,
                 get_market_overview,
+                get_auction_summary,
                 get_limit_up_ladder,
                 get_index_technical,
                 get_sector_overview,
@@ -85,12 +95,10 @@ async def run_skill(
                 get_sector_anomaly,
                 search_knowledge_base,
             ],
-            system_prompt=(
-                f"{prompt_config.system_prompt.strip()}\n\n"
-                f"{load_skill_instructions(SKILL_ID)}\n\n{load_skill_methodology(SKILL_ID)}"
-            ),
+            system_prompt=system_prompt,
             name=SKILL_ID,
         )
+        system_prompt_holder["prompt"] = system_prompt
 
         started = time.perf_counter()
         contents = await invoke_sections(
@@ -128,4 +136,18 @@ async def run_skill(
         task_key="market_daily_review",
     )
     model_name = f"{cfg.provider}/{cfg.model_name}"
+
+    from app.services.trading.agent_llm_snapshot import record_snapshot
+
+    await record_snapshot(
+        session,
+        trade_date=trade_date,
+        agent_key="market-review",
+        scene=SKILL_ID,
+        model=model_name,
+        system_prompt=system_prompt_holder.get("prompt"),
+        prompt=user_prompt,
+        output=contents,
+        latency_ms=latency_ms,
+    )
     return contents, model_name, latency_ms

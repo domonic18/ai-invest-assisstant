@@ -6,7 +6,7 @@ L2 阈值分档与抑制原因、run_tick shadow 全链路留痕绝不下单、
 run_tail_check 状态短路幂等与持仓止损强检、plan_stock_codes。
 """
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -59,6 +59,9 @@ def _plan(**overrides: object) -> SimpleNamespace:
         "basis": "b",
         "triggered_cl_ord_id": None,
         "triggered_at": None,
+        "thesis_id": None,
+        "valid_until": None,
+        "max_wait_days": None,
         "raw": None,
     }
     base.update(overrides)
@@ -670,8 +673,8 @@ class TestRunTick:
 @pytest.mark.unit
 class TestRunTailCheck:
     async def test_shadow_tail_stop_observation(self) -> None:
-        """尾盘强检跌破止损：shadow 落观测不下单；当日未触发计划批量置 expired。"""
-        session = _session(scalars_result=[_plan(id=1, stop_loss=Decimal("9.50"))], rowcount=2)
+        """尾盘强检跌破止损：shadow 落观测不下单；纯日内计划条件过期置 expired。"""
+        session = _session(scalars_result=[_plan(id=1, stop_loss=Decimal("9.50"))])
         with (
             patch.object(svc.agent_registry, "get_intraday_agents", new=AsyncMock(return_value=[_agent("shadow")])),
             patch.object(exe.account_service, "resolve_agent_account", AsyncMock(return_value=SimpleNamespace())),
@@ -685,7 +688,7 @@ class TestRunTailCheck:
                 recorders={},
             )
             order_mock.assert_not_called()
-        assert counters == {"expired": 2, "checked": 1, "triggered": 1, "executed": 0}
+        assert counters == {"expired": 1, "pending": 0, "checked": 1, "triggered": 1, "executed": 0}
         row = _observations(session)[0]
         assert row.plan_id is None
         assert row.l0_verdict == dec.L0_TRIGGERED
@@ -694,24 +697,56 @@ class TestRunTailCheck:
         assert row.suppression_reason == dec.SUPPRESS_SHADOW
         assert row.market_snapshot["window"] == "tail_check"
 
+    async def test_waiting_plan_goes_pending_with_max_wait_days(self) -> None:
+        """带 max_wait_days 的计划尾盘未触发 → pending，valid_until 按交易日推进。"""
+        plan = _plan(id=2, max_wait_days=3)
+        session = _session(scalars_result=[plan])
+        with (
+            patch.object(svc.agent_registry, "get_intraday_agents", new=AsyncMock(return_value=[_agent("shadow")])),
+            patch.object(exe.account_service, "resolve_agent_account", AsyncMock(return_value=SimpleNamespace())),
+            patch.object(
+                svc.trade_calendar_service,
+                "advance_trading_days",
+                AsyncMock(return_value=_DATE + timedelta(days=3)),
+            ),
+        ):
+            counters = await svc.run_tail_check(
+                session, trade_date=_DATE, now=_NOW, quotes={}
+            )
+        assert counters == {"expired": 0, "pending": 1, "checked": 0, "triggered": 0, "executed": 0}
+        assert plan.status == "pending"
+        assert plan.valid_until == _DATE + timedelta(days=3)
+
+    async def test_dead_thesis_plan_expires_not_pending(self) -> None:
+        """关联 thesis 已失效的计划尾盘直接 expired（意图消失，不进等待）。"""
+        plan = _plan(id=3, thesis_id=7, max_wait_days=1)
+        thesis = SimpleNamespace(id=7, status="invalidated", invalidated_reason="跌破关键位")
+        session = _session(scalars_result=[plan])
+        with (
+            patch.object(svc.agent_registry, "get_intraday_agents", new=AsyncMock(return_value=[_agent("shadow")])),
+            patch.object(svc.agent_thesis_service, "theses_by_ids", AsyncMock(return_value={7: thesis})),
+            patch.object(exe.account_service, "resolve_agent_account", AsyncMock(return_value=SimpleNamespace())),
+        ):
+            counters = await svc.run_tail_check(
+                session, trade_date=_DATE, now=_NOW, quotes={}
+            )
+        assert counters["expired"] == 1
+        assert counters["pending"] == 0
+        assert plan.status == "expired"
+        assert "thesis#7" in plan.invalid_reason
+        assert "跌破关键位" in plan.invalid_reason
+
     async def test_state_short_circuit_idempotent(self) -> None:
         """二次尾盘跑批已无 active 行：expired 计数归零（状态短路幂等）。"""
-        session = _session(scalars_result=[], rowcount=0)
+        first_set = [_plan(id=1), _plan(id=2)]
 
-        def _dates_result() -> MagicMock:
-            result = MagicMock()
-            result.all.return_value = [("short-line", _DATE)]
-            return result
-
-        # 每轮 run_tail_check 两次 execute：生效日期查询 + 计划状态 UPDATE
-        session.execute = AsyncMock(
-            side_effect=[
-                _dates_result(),
-                MagicMock(rowcount=2),
-                _dates_result(),
-                MagicMock(rowcount=0),
-            ]
-        )
+        session = MagicMock()
+        session.scalars = AsyncMock(side_effect=[first_set, first_set, [], first_set])
+        dates_result = MagicMock()
+        dates_result.all.return_value = [("short-line", _DATE)]
+        session.execute = AsyncMock(return_value=dates_result)
+        session.add = MagicMock()
+        session.commit = AsyncMock()
         with (
             patch.object(svc.agent_registry, "get_intraday_agents", new=AsyncMock(return_value=[_agent("shadow")])),
             patch.object(exe.account_service, "resolve_agent_account", AsyncMock(return_value=SimpleNamespace())),
@@ -754,7 +789,7 @@ class TestRunTailCheck:
         assert _observations(session) == []
 
     async def test_missing_account_skips_holdings_check(self) -> None:
-        session = _session(scalars_result=[], rowcount=1)
+        session = _session(scalars_result=[])
         with (
             patch.object(svc.agent_registry, "get_intraday_agents", new=AsyncMock(return_value=[_agent("shadow")])),
             patch.object(
@@ -764,8 +799,7 @@ class TestRunTailCheck:
             ),
         ):
             counters = await svc.run_tail_check(session, trade_date=_DATE, now=_NOW, quotes={})
-        assert counters == {"expired": 1, "checked": 0, "triggered": 0, "executed": 0}
-        session.scalars.assert_not_awaited()
+        assert counters == {"expired": 0, "pending": 0, "checked": 0, "triggered": 0, "executed": 0}
 
 
 @pytest.mark.unit

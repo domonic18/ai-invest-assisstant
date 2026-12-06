@@ -34,6 +34,13 @@ class Settings(BaseSettings):
     celery_result_backend: str = "redis://localhost:6379/2"
     celery_task_default_queue: str = "collector.batch"
     celery_result_expires: int = 3600
+    # 回放回测任务时限：须低于 celery_broker_visibility_timeout（否则长任务
+    # 会被 broker 重新投递，见上方 hk-kline 重投事故注释）；12 交易日窗口
+    # 实测约 35 分钟，5400s 覆盖最慢日重试场景
+    backtest_run_soft_time_limit: int = 5400
+    backtest_run_time_limit: int = 5700
+    backtest_analyze_soft_time_limit: int = 600
+    backtest_analyze_time_limit: int = 660
     # broker 可见性超时（秒）：消息被取出后在此时限内不被重新投递。
     # 必须大于全局硬时限 task_time_limit(4800)，否则跑超时限的任务会被
     # broker 重新投递，acks_late 下形成重复投递楔锁（2026-11-05 hk-kline

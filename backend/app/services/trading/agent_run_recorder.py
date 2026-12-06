@@ -4,7 +4,7 @@ agent_run / agent_run_step 的唯一写入方：服务层在生成入口构造 r
 按步骤 ``step()`` 记录执行轨迹，``finish()`` 收口状态与结果摘要。
 
 观测与业务解耦的两条硬约束：
-- **独立 session**：每次写入新开 ``AsyncSessionLocal`` 即写即 commit，
+- **独立 session**：每次写入新开 ``get_session_factory()`` 即写即 commit，
   业务事务回滚不连带丢观测行（failed run 也要留轨迹）；
 - **观测永不拖垮业务**：recorder 内部异常一律吞掉 + structlog warning，
   调用方无需 try/except 包裹。
@@ -24,7 +24,7 @@ import structlog
 from sqlalchemy import update
 
 from app.core.clock import utc_now
-from app.core.database import AsyncSessionLocal
+from app.core.database import get_session_factory
 from app.models.agent_run import AgentRun, AgentRunStep
 
 logger = structlog.get_logger(__name__)
@@ -121,7 +121,7 @@ class AgentRunRecorder:
     async def start(self) -> None:
         """落 running 会话头；失败仅告警，业务流程照常执行。"""
         try:
-            async with AsyncSessionLocal() as session:
+            async with get_session_factory()() as session:
                 row = AgentRun(
                     agent_key=self.agent_key,
                     kind=self.kind,
@@ -189,7 +189,7 @@ class AgentRunRecorder:
             (finished_at - self._started_at) / timedelta(milliseconds=1)
         )
         try:
-            async with AsyncSessionLocal() as session:
+            async with get_session_factory()() as session:
                 await session.execute(
                     update(AgentRun)
                     .where(AgentRun.id == self._run_id)
@@ -223,7 +223,7 @@ class AgentRunRecorder:
         if self._run_id is None:
             return
         try:
-            async with AsyncSessionLocal() as session:
+            async with get_session_factory()() as session:
                 session.add(
                     AgentRunStep(
                         run_id=self._run_id,
