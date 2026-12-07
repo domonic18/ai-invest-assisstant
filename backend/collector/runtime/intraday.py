@@ -9,6 +9,8 @@
 - 行情供给：当日计划标的集合（个位数）直拉 hq.sinajs.cn 批量快照（sina_quote
   cron */5 对 60s tick 太陈旧），分时形态输入读 ``quote_kline_stock_minute``
   当日序列（tencent 盘中采集供给），指数环境读 Redis ``market:index_spot``；
+- 尾盘试探探测：尾盘窗口（14:50-15:00）每日首个 tick 拉一次全市场快照，
+  交 ``agent_tail_probe`` 判市场 gate 与候选并留痕（影子期，不下单）；
 - 心跳：``collector:stream:intraday_exec:heartbeat``（TTL 120s）供 compose
   healthcheck 判活；失败指数退避 10→600s；SIGINT/SIGTERM 优雅退出。
 
@@ -32,12 +34,17 @@ import structlog
 from app.core.clock import CN_TZ, in_tail_check_window, in_trading_session, now_cn, utc_now
 from app.core.constants import INTRADAY_EXEC_SOURCE, STREAM_HEARTBEAT_KEY_TEMPLATE
 from app.core.database import AsyncSessionLocal, engine
-from app.services.trading import agent_intraday_service, agent_registry
+from app.services.trading import agent_intraday_service, agent_registry, agent_tail_probe
 from app.services.trading.agent_run_recorder import AgentRunRecorder
 from collector.core.async_helpers import run_in_thread
 from collector.core.calendar import is_trading_day
 from collector.core.logging import configure_logging
 from collector.spiders.sina_index_spot import REDIS_KEY as INDEX_SPOT_KEY
+from collector.spiders.sina_market_snapshot import (
+    breadth_from_rows,
+    fetch_spot_df,
+    snapshot_rows,
+)
 from collector.spiders.sina_snapshot import fetch_sina_quotes
 
 logger = structlog.get_logger(__name__)
@@ -91,6 +98,7 @@ class IntradayRunner:
         self._stop = asyncio.Event()
         self._recorders: dict[str, AgentRunRecorder] = {}
         self._recorder_date: date | None = None
+        self._probe_date: date | None = None
 
     def request_stop(self) -> None:
         """请求停止（信号处理器调用，协作式退出）。"""
@@ -116,6 +124,30 @@ class IntradayRunner:
             await recorder.start()
         self._recorder_date = trade_date
 
+    async def _run_tail_probe(self, session: Any, trade_date: date, now: datetime) -> None:
+        """尾盘试探探测（每日一次，尾盘窗口首个 tick）：影子期只留痕，不下单。
+
+        探测用探测时点的全市场快照（涨跌家数 + 逐票价量），指数分时与量能
+        基线由服务层读库。取数失败按「快照不可用」留痕，不放行。
+        """
+        if self._probe_date == trade_date:
+            return
+        self._probe_date = trade_date
+        try:
+            df = await fetch_spot_df()
+            rows = snapshot_rows(df)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("tail_probe_snapshot_failed", error=str(exc))
+            rows = []
+        counters = await agent_tail_probe.run_tail_probe(
+            session,
+            trade_date=trade_date,
+            now=utc_now(),
+            snapshot_rows=rows,
+            breadth=breadth_from_rows(rows),
+        )
+        logger.info("tail_probe", **counters)
+
     async def tick(self, *, force: bool = False) -> dict[str, int] | None:
         """单次 tick：取计划标的行情 → 按时段分派 run_tick / run_tail_check。"""
         now = now_cn()
@@ -126,6 +158,7 @@ class IntradayRunner:
             quotes = await run_in_thread(fetch_sina_quotes, sorted(codes)) if codes else {}
             index_snapshot = await read_index_spot(self._redis)
             if in_tail_check_window(now):
+                await self._run_tail_probe(session, trade_date, now)
                 counters = await agent_intraday_service.run_tail_check(
                     session,
                     trade_date=trade_date,
