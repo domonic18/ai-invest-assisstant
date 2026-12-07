@@ -73,7 +73,7 @@ async def run_tail_probe(
     now: datetime,
     snapshot_rows: list[dict[str, Any]],
     breadth: dict[str, int],
-) -> dict[str, int]:
+) -> dict[str, Any]:
     """跑一次尾盘试探探测：市场 gate + 候选筛选 + 留痕（不下单）。
 
     Args:
@@ -86,7 +86,7 @@ async def run_tail_probe(
     Returns:
         计数器：``probed``/``gate_passed``/``candidates``/``gate_reason``。
     """
-    counters = {
+    counters: dict[str, Any] = {
         "probed": 1,
         "gate_passed": 0,
         "candidates": 0,
@@ -167,7 +167,7 @@ async def run_tail_probe_standalone(
     now: datetime,
     snapshot_rows: list[dict[str, Any]],
     breadth: dict[str, int],
-) -> dict[str, int]:
+) -> dict[str, Any]:
     """自带会话的探测入口（供手工验证与盘外回放使用）。"""
     async with AsyncSessionLocal() as session:
         return await run_tail_probe(
