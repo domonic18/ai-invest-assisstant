@@ -37,12 +37,12 @@ from app.models.collector_log import CollectorLog
 from app.models.collector_task import CollectorTask
 from app.models.kline import KlineMinute
 from app.models.quote_auction_index import IndexAuction
-from app.repositories.market.kline_repository import fetch_trade_dates_between
 from app.services.admin.system_status_service import (
     BROKER_SOCKET_TIMEOUT,
     EXPECTED_WORKER_PREFIXES,
     INSPECT_PING_TIMEOUT,
 )
+from app.services.market.trade_calendar_service import is_trading_day
 
 logger = structlog.get_logger(__name__)
 
@@ -297,9 +297,9 @@ class OpsHealthSnapshotService:
         today = now_cn_dt.date()
         is_trade_day = False
         try:
-            is_trade_day = today in await fetch_trade_dates_between(
-                self._session, today, today
-            )
+            # 交易日历行权威（种子覆盖全年）；不能用 sh000001 当日日 K 判定——
+            # 日 K 盘后才落库，交易时段内会误判非交易日、豁免掉盘中新鲜度告警
+            is_trade_day = await is_trading_day(self._session, today)
         except Exception as exc:  # noqa: BLE001 - 交易日历失败降级为 closed
             logger.warning("health_snapshot_calendar_failed", error=str(exc))
         session_str = market_session(now_cn_dt, is_trade_day)
