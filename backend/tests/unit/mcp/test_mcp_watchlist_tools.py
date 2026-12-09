@@ -275,7 +275,7 @@ def test_manage_group_delete_maps_service_error():
     assert result == {"error": "Default group cannot be deleted"}
 
 
-def test_register_tools_exposes_fifteen_tools():
+def test_register_tools_exposes_sixteen_tools():
     mcp = MagicMock()
     mcp_tools.register_tools(mcp)
-    assert mcp.add_tool.call_count == 15
+    assert mcp.add_tool.call_count == 16

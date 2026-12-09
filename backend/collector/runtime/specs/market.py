@@ -10,7 +10,10 @@ SPECS: tuple[TaskSpec, ...] = (
         label="行情快照",
         description="盘中采集全市场个股行情快照，为异动检测与复盘提供价量数据",
         data_type="quote",
-        collectors={"sina": "collector.spiders.sina_quote:SinaQuoteCollector"},
+        collectors={
+            "sina": "collector.spiders.sina_quote:SinaQuoteCollector",
+            "tencent": "collector.spiders.tencent_quote:TencentQuoteCollector",
+        },
     ),
     TaskSpec(
         name="hk-quote",
@@ -36,6 +39,7 @@ SPECS: tuple[TaskSpec, ...] = (
         data_type="index_spot",
         collectors={
             "sina": "collector.spiders.sina_index_spot:SinaIndexSpotCollector",
+            "tencent": "collector.spiders.tencent_index_spot:TencentIndexSpotCollector",
         },
     ),
     TaskSpec(
@@ -45,6 +49,7 @@ SPECS: tuple[TaskSpec, ...] = (
         data_type="index_minute",
         collectors={
             "sina": "collector.spiders.sina_index_minute:SinaIndexMinuteCollector",
+            "tencent": "collector.spiders.tencent_index_minute:TencentIndexMinuteCollector",
         },
         run_params=("trade_date",),
         converters={"trade_date": date.fromisoformat},

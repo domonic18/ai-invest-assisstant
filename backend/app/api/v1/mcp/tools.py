@@ -1,7 +1,8 @@
 """MCP 工具集（docs/requirement/10 §5）。
 
 工具层只做三件事：Scope 校验、参数解析、复用服务层取数后裁剪输出。
-开放范围：9 个只读工具（P0）+ 6 个自选股工具（P1，读写 scope 分离）；
+开放范围：9 个只读工具（P0）+ 6 个自选股工具（P1，读写 scope 分离）
++ 1 个运营健康快照（health:read，ops PAT 专用）；
 交易写操作（下单/计划）与 LLM 生成入口不在此开放。业务失败返回
 ``{"error": ...}``，鉴权/越权以 ``ToolError`` 返回（客户端可区分协议错误与业务空态）。
 """
@@ -15,6 +16,7 @@ from mcp.server.fastmcp.exceptions import ToolError
 
 from app.core.config import get_settings
 from app.core.constants import (
+    API_KEY_SCOPE_HEALTH_READ,
     API_KEY_SCOPE_KB_READ,
     API_KEY_SCOPE_MARKET_READ,
     API_KEY_SCOPE_TRADING_READ,
@@ -657,6 +659,22 @@ async def manage_watchlist_group(
     }
 
 
+async def get_health_snapshot() -> dict[str, Any]:
+    """获取系统运营健康快照（只读）。
+
+    返回 freshness / db / queue 三域事实与 ``problems[]`` 问题清单
+    （severity: critical/warning；problems 为空表示当前无超阈项）。
+    ``market_session`` 为 A 股时段（closed 时段盘中新鲜度阈值自动豁免）；
+    采集源连败 ≥2 warning / ≥3 critical。供巡检与按需排障使用。
+    """
+    _require_scope(API_KEY_SCOPE_HEALTH_READ)
+
+    from app.services.admin.ops_health_service import OpsHealthSnapshotService
+
+    async with AsyncSessionLocal() as session:
+        return await OpsHealthSnapshotService(session).get_snapshot()
+
+
 def register_tools(mcp: FastMCP) -> None:
     """把工具注册到 FastMCP 实例（工具描述取函数 docstring）。"""
     for fn in (
@@ -675,5 +693,6 @@ def register_tools(mcp: FastMCP) -> None:
         remove_watchlist_stocks,
         move_watchlist_stock,
         manage_watchlist_group,
+        get_health_snapshot,
     ):
         mcp.add_tool(fn)

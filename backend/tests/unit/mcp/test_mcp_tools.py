@@ -280,4 +280,30 @@ def test_all_tools_registered():
         "remove_watchlist_stocks",
         "move_watchlist_stock",
         "manage_watchlist_group",
+        "get_health_snapshot",
     ]
+
+
+def test_health_snapshot_requires_scope():
+    with _auth(["market:read"]):
+        with pytest.raises(ToolError, match="health:read"):
+            _run(mcp_tools.get_health_snapshot())
+
+
+def test_health_snapshot_delegates_to_service():
+    payload = {
+        "generated_at": "2026-12-09T15:00:00+00:00",
+        "market_session": "closed",
+        "problems": [],
+        "problem_counts": {"critical": 0, "warning": 0},
+    }
+    with _auth(["health:read"]), patch.object(
+        mcp_tools, "AsyncSessionLocal", return_value=_session_ctx()
+    ), patch(
+        "app.services.admin.ops_health_service.OpsHealthSnapshotService"
+    ) as mock_cls:
+        mock_cls.return_value.get_snapshot = AsyncMock(return_value=payload)
+        result = _run(mcp_tools.get_health_snapshot())
+
+    assert result == payload
+    mock_cls.return_value.get_snapshot.assert_awaited_once()

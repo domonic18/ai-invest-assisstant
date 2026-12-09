@@ -25,8 +25,10 @@ class CollectorTask(Base):
     trade_day_only: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     market: Mapped[str] = mapped_column(String(4), default="cn", nullable=False)
     last_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_success_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_status: Mapped[str] = mapped_column(String(20), default="pending", nullable=False)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    consecutive_failures: Mapped[int] = mapped_column(default=0, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, nullable=False
     )

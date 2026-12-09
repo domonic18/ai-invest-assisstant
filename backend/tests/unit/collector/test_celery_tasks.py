@@ -1,7 +1,9 @@
 """通用 Celery 采集任务包装器契约测试。"""
 
 import asyncio
-from unittest.mock import AsyncMock, patch
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from celery.exceptions import Retry, SoftTimeLimitExceeded
@@ -12,6 +14,7 @@ from collector.celery_tasks import (
     CollectorTaskFailedError,
     _result_to_dict,
     _retry_countdown,
+    _update_task_schedule_state,
     run_collector_task,
 )
 from collector.core.base import CollectResult, CollectStatus
@@ -233,6 +236,62 @@ class TestFailedResultRetry:
         task.pop_request()
 
         assert returned["status"] == "skipped"
+
+
+@pytest.mark.unit
+class TestUpdateTaskScheduleStateFailureCounter:
+    """连败计数：FAILED 递增 / SUCCESS/PARTIAL 归零并刷新 last_success_at /
+    SKIPPED 保持原值（健康快照 problems[] 告警的数据基础）。"""
+
+    @staticmethod
+    def _run_with_task(
+        result: CollectResult | None, error: str | None = None
+    ) -> MagicMock:
+        task_row = MagicMock(consecutive_failures=2, last_success_at=None)
+        session = MagicMock()
+        session.scalar = AsyncMock(return_value=task_row)
+        session.commit = AsyncMock()
+
+        @asynccontextmanager
+        async def _fake_session_local():
+            yield session
+
+        with patch(
+            "collector.celery_tasks.AsyncSessionLocal", _fake_session_local
+        ):
+            asyncio.run(
+                _update_task_schedule_state({"task": "quote"}, result, error)
+            )
+        return task_row
+
+    def test_failed_increments_counter(self) -> None:
+        result = CollectResult(source="sina", data_type="quote", status=CollectStatus.FAILED)
+        task_row = self._run_with_task(result)
+        assert task_row.consecutive_failures == 3
+        assert task_row.last_success_at is None
+
+    def test_success_resets_counter_and_sets_last_success(self) -> None:
+        result = CollectResult(source="sina", data_type="quote", status=CollectStatus.SUCCESS)
+        task_row = self._run_with_task(result)
+        assert task_row.consecutive_failures == 0
+        assert isinstance(task_row.last_success_at, datetime)
+        assert task_row.last_success_at.tzinfo is timezone.utc
+
+    def test_partial_resets_counter(self) -> None:
+        result = CollectResult(source="sina", data_type="quote", status=CollectStatus.PARTIAL)
+        task_row = self._run_with_task(result)
+        assert task_row.consecutive_failures == 0
+
+    def test_skipped_keeps_counter(self) -> None:
+        result = CollectResult(source="sina", data_type="quote", status=CollectStatus.SKIPPED)
+        task_row = self._run_with_task(result)
+        assert task_row.consecutive_failures == 2
+        assert task_row.last_success_at is None
+
+    def test_exception_failure_increments_counter(self) -> None:
+        task_row = self._run_with_task(None, error="ValueError: boom")
+        assert task_row.consecutive_failures == 3
+        assert task_row.last_status == CollectStatus.FAILED.value
 
 
 @pytest.mark.unit

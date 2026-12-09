@@ -443,7 +443,11 @@ async def _update_task_schedule_state(
     result: CollectResult | None,
     error: str | None,
 ) -> None:
-    """为定时任务运行更新 collector_task 的生命周期字段。"""
+    """为定时任务运行更新 collector_task 的生命周期字段。
+
+    连败计数服务于健康快照告警（源连续失败 ≥3 → critical）：FAILED 递增，
+    SUCCESS/PARTIAL 归零并刷新 last_success_at，SKIPPED（良性跳过）保持原值。
+    """
     task_name = payload.get("task_name") or payload.get("task")
     if not task_name:
         return
@@ -458,9 +462,15 @@ async def _update_task_schedule_state(
         if result is not None:
             task.last_status = result.status.value
             task.last_error = "\n".join(result.errors) if result.errors else None
+            if result.status == CollectStatus.FAILED:
+                task.consecutive_failures += 1
+            elif result.status != CollectStatus.SKIPPED:
+                task.consecutive_failures = 0
+                task.last_success_at = datetime_now_utc()
         else:
             task.last_status = CollectorStatus.FAILED
             task.last_error = error
+            task.consecutive_failures += 1
         await session.commit()
 
 
