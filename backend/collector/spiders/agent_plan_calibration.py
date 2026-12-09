@@ -24,7 +24,7 @@ from app.services.trading.agent_plan_calibration import (
 from collector.core.async_helpers import run_in_thread
 from collector.core.base import BaseCollector, CollectResult, CollectStatus
 from collector.core.calendar import is_trading_day, latest_trading_day
-from collector.spiders.sina_snapshot import fetch_sina_quotes
+from collector.spiders.stock_quotes import fetch_realtime_quotes
 
 
 def _current_window() -> str:
@@ -91,7 +91,7 @@ class AgentPlanCalibrationCollector(BaseCollector):
                 finished_at=datetime.now(timezone.utc),
             )
 
-        quotes = await run_in_thread(fetch_sina_quotes, sorted(codes)) if codes else {}
+        quotes = await run_in_thread(fetch_realtime_quotes, sorted(codes)) if codes else {}
         lines: list[str] = []
         errors: list[str] = []
         details: dict[str, dict[str, Any]] = {}

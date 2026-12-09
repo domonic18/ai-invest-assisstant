@@ -124,7 +124,7 @@ async def run_calibration(
         trade_date: 基准交易日（只对生效计划集表态：各 Agent ``plan_date``
             ≤ trade_date 的最近一份——计划 T-1 盘后生成、T 日盘中消费）。
         window: 校准窗口 ``1020``/``1320``。
-        quotes: 计划标的实时行情（``fetch_sina_quotes`` 形状，采集器预取）。
+        quotes: 计划标的实时行情（``fetch_realtime_quotes`` 形状，采集器预取）。
 
     Returns:
         计数摘要（total/maintain/adjust/cancel/add/applied/shadow/rejected
