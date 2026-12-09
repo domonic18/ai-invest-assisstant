@@ -190,6 +190,7 @@ API_KEY_SCOPE_WATCHLIST_READ = "watchlist:read"
 API_KEY_SCOPE_WATCHLIST_WRITE = "watchlist:write"
 API_KEY_SCOPE_REPORTS_READ = "reports:read"
 API_KEY_SCOPE_REPORTS_COLLECT = "reports:collect"
+API_KEY_SCOPE_HEALTH_READ = "health:read"
 
 API_KEY_SCOPES: tuple[str, ...] = (
     API_KEY_SCOPE_MARKET_READ,
@@ -199,6 +200,7 @@ API_KEY_SCOPES: tuple[str, ...] = (
     API_KEY_SCOPE_WATCHLIST_WRITE,
     API_KEY_SCOPE_REPORTS_READ,
     API_KEY_SCOPE_REPORTS_COLLECT,
+    API_KEY_SCOPE_HEALTH_READ,
 )
 
 # 个人设置自助签发的默认 scope：只授已上线的 MCP 工具（含 P1 自选股读写），
