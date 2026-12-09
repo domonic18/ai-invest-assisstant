@@ -83,7 +83,7 @@ def _patch_env(
             AsyncMock(return_value=codes if codes is not None else {"600000", "000001"}),
         ),
         patch(
-            "collector.spiders.agent_plan_calibration.fetch_sina_quotes",
+            "collector.spiders.agent_plan_calibration.fetch_realtime_quotes",
             MagicMock(return_value={"600000": {"price": 10.0}}),
         ),
         patch(

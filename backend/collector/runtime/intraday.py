@@ -6,8 +6,8 @@
 
 - 时段门控：``collector.core.calendar.is_trading_day`` + ``app.core.clock``
   时段谓词；非交易时段长睡至下一窗口入口；
-- 行情供给：当日计划标的集合（个位数）直拉 hq.sinajs.cn 批量快照（sina_quote
-  cron */5 对 60s tick 太陈旧），分时形态输入读 ``quote_kline_stock_minute``
+- 行情供给：当日计划标的集合（个位数）直拉实时批量快照（腾讯主源、新浪兜底，
+  sina_quote cron */5 对 60s tick 太陈旧），分时形态输入读 ``quote_kline_stock_minute``
   当日序列（tencent 盘中采集供给），指数环境读 Redis ``market:index_spot``；
 - 尾盘试探探测：尾盘窗口（14:50-15:00）每日首个 tick 拉一次全市场快照，
   交 ``agent_tail_probe`` 判市场 gate 与候选并留痕（影子期，不下单）；
@@ -45,7 +45,7 @@ from collector.spiders.sina_market_snapshot import (
     fetch_spot_df,
     snapshot_rows,
 )
-from collector.spiders.sina_snapshot import fetch_sina_quotes
+from collector.spiders.stock_quotes import fetch_realtime_quotes
 
 logger = structlog.get_logger(__name__)
 
@@ -155,7 +155,7 @@ class IntradayRunner:
         async with AsyncSessionLocal() as session:
             await self._ensure_recorders(session, trade_date)
             codes = await agent_intraday_service.plan_stock_codes(session, trade_date=trade_date)
-            quotes = await run_in_thread(fetch_sina_quotes, sorted(codes)) if codes else {}
+            quotes = await run_in_thread(fetch_realtime_quotes, sorted(codes)) if codes else {}
             index_snapshot = await read_index_spot(self._redis)
             if in_tail_check_window(now):
                 await self._run_tail_probe(session, trade_date, now)
