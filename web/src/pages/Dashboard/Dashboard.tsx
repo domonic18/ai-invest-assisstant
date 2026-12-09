@@ -19,7 +19,6 @@ import {
 import { AiReviewSection } from './components/AiReviewSection'
 import { HkGainersCard } from './components/HkGainersCard'
 import { LimitUpSection } from './components/LimitUpSection'
-import { MarketEvolutionPanel } from './components/MarketEvolutionPanel'
 import { MarketStatsSection } from './components/MarketStatsSection'
 import { SectorSection } from './components/SectorSection'
 import { TurnoverCompareCard } from './components/TurnoverCompareCard'
@@ -118,7 +117,6 @@ export function Dashboard() {
         </div>
 
         <div className="space-y-6">
-          <MarketEvolutionPanel />
           <AiReviewSection
             tradeDate={tradeDate}
             viewDate={tradeDate ?? stats?.tradeDate ?? limitUp?.tradeDate}

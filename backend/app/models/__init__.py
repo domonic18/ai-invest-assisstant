@@ -90,6 +90,7 @@ from app.models.quote_sector import SectorQuoteDaily
 from app.models.skill import Skill, UserSkill
 from app.models.social import AsrChannelConfig, SocialAccount, SocialPost, SocialSentiment
 from app.models.stock import StockBasic
+from app.models.tail_probe import TailProbeObservation
 from app.models.tracked_index import TrackedIndexConfig
 from app.models.user import User
 from app.models.user_api_key import UserApiKey
@@ -176,6 +177,7 @@ __all__ = [
     "StockAnomaly",
     "StockBasic",
     "SystemSetting",
+    "TailProbeObservation",
     "TrackedIndexConfig",
     "User",
     "UserAiQuota",
