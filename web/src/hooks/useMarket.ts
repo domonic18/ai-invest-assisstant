@@ -13,11 +13,9 @@ import {
   fetchLimitUp,
   fetchLimitUpIntraday,
   fetchMarketIndices,
-  fetchMarketRegime,
   fetchMarketReview,
   fetchMarketReviewDates,
   fetchMarketStats,
-  fetchPredictionLedger,
   fetchSectorOverview,
   fetchSectorQuotes,
   fetchTurnoverCompare,
@@ -186,24 +184,6 @@ export function useSectorQuotes(sectorType: string) {
   return useQuery({
     queryKey: queryKeys.market.sectorQuotes(sectorType),
     queryFn: () => fetchSectorQuotes(sectorType),
-    staleTime: 5 * 60_000,
-  })
-}
-
-/** 市场阶段评估：当前 regime + 演化链 + 当日核对（复盘页板块数据源）。 */
-export function useMarketRegime() {
-  return useQuery({
-    queryKey: queryKeys.market.regime,
-    queryFn: fetchMarketRegime,
-    staleTime: 5 * 60_000,
-  })
-}
-
-/** 预测台账：分页明细 + 分类型命中率摘要（复盘页 tab 数据源）。 */
-export function usePredictionLedger(status?: string) {
-  return useQuery({
-    queryKey: queryKeys.market.predictions(status),
-    queryFn: () => fetchPredictionLedger({ limit: 100, status }),
     staleTime: 5 * 60_000,
   })
 }
