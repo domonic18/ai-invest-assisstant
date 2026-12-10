@@ -46,6 +46,7 @@ from app.services.trading.agent_intraday_decision import (
     REASON_STOP_LOSS,
     SUPPRESS_NO_ACCOUNT,
     SUPPRESS_PLAN_INVALID,
+    SUPPRESS_QUOTE_UNAVAILABLE,
     L0Result,
     _answers_payload,
     _choice_answer,
@@ -63,6 +64,68 @@ from app.services.trading.agent_intraday_exec import (
     execute_tail_stop,
 )
 from app.services.trading.agent_run_recorder import AgentRunRecorder
+
+#: 行情缺失留痕节流窗口：60s tick 下不节流会每标的每天 ~240 条重复留痕
+QUOTE_UNAVAILABLE_TRACE_INTERVAL_S = 600
+
+
+async def _trace_quote_unavailable(
+    session: AsyncSession,
+    *,
+    agent_key: str,
+    plan_id: int | None,
+    stock_code: str,
+    trade_date: date,
+    now: datetime,
+    quote: dict[str, Any] | None,
+    detail: str,
+    is_shadow: bool,
+    throttle_seconds: int | None = None,
+) -> None:
+    """行情缺失/停牌留痕（沉默治理）：写 ``quote_unavailable`` 抑制观测行。
+
+    run_tick / run_tail_check 对缺行情标的的跳过原本完全静默（12-09 行情源
+    故障整天零观测无任何痕迹的教训）——本助手把跳过显式落观测，显示层据此
+    提示「行情缺失」。``throttle_seconds`` 非 None 时按 agent+plan 查窗口内
+    已有留痕则跳过（60s tick 防重复刷屏）；尾盘止损强检每日一次不节流。
+    """
+    if throttle_seconds is not None:
+        recent = await session.scalar(
+            select(func.count())
+            .select_from(PaperTradeExecObservation)
+            .where(
+                PaperTradeExecObservation.agent_key == agent_key,
+                PaperTradeExecObservation.plan_id == plan_id,
+                PaperTradeExecObservation.suppression_reason
+                == SUPPRESS_QUOTE_UNAVAILABLE,
+                PaperTradeExecObservation.tick_time
+                >= now - timedelta(seconds=throttle_seconds),
+            )
+        )
+        if recent:
+            return
+    session.add(
+        PaperTradeExecObservation(
+            tick_time=now,
+            trade_date=trade_date,
+            agent_key=agent_key,
+            plan_id=plan_id,
+            stock_code=stock_code,
+            market_snapshot={
+                "price": quote.get("price") if quote else None,
+                "prev_close": quote.get("prev_close") if quote else None,
+                "change_pct": quote.get("change_pct") if quote else None,
+                "window": "quote_unavailable",
+                "l0_detail": detail,
+            },
+            l0_verdict=L0_NO_ACTION,
+            trigger_reason=None,
+            decision_answers=None,
+            action=ACTION_SUPPRESS,
+            suppression_reason=SUPPRESS_QUOTE_UNAVAILABLE,
+            is_shadow=is_shadow,
+        )
+    )
 
 
 async def run_tick(
@@ -82,7 +145,8 @@ async def run_tick(
     active/pending 行 ∪ 更早日期仍未超 valid_until 的 pending 行（跨日存续，
     方案 #11 §6.2），且一律不超 valid_until。判断模型对全部触发计划只发起一次
     批量 ``ask_decision``；shadow 模式不下单，active 模式经 ``execute_agent_order``
-    下单并推进计划状态机。返回计数器（evaluated/candidates/executed/suppressed/degraded）。
+    下单并推进计划状态机。返回计数器
+    （evaluated/candidates/executed/suppressed/degraded/quote_unavailable）。
     ``minute_bars`` 为当日分钟线序列（``load_minute_bars`` 产出），供分时形态题作答。
     """
     counters = {
@@ -93,6 +157,7 @@ async def run_tick(
         "suppressed": 0,
         "degraded": 0,
         "invalidated": 0,
+        "quote_unavailable": 0,
     }
     agents = await agent_registry.get_intraday_agents(session)
     plan_dates = await _effective_plan_dates(session, trade_date)
@@ -126,10 +191,23 @@ async def run_tick(
         evaluated: list[tuple[AgentTradePlan, dict[str, Any], L0Result]] = []
         for plan in plans:
             quote = quotes.get(plan.stock_code)
-            if quote is None:
-                continue
-            price = float(quote["price"]) if quote.get("price") else 0.0
-            if price <= 0:  # 停牌/行情缺失：本 tick 不评判
+            price = float(quote["price"]) if quote and quote.get("price") else 0.0
+            if quote is None or price <= 0:
+                # 停牌/快照缺失：本 tick 不评判，但必须留痕（沉默治理，
+                # 2026-12-09 行情源故障整天零观测无任何痕迹的教训）
+                counters["quote_unavailable"] += 1
+                await _trace_quote_unavailable(
+                    session,
+                    agent_key=agent.agent_key,
+                    plan_id=plan.id,
+                    stock_code=plan.stock_code,
+                    trade_date=trade_date,
+                    now=now,
+                    quote=quote,
+                    detail="实时行情快照缺失" if quote is None else "停牌或价格无效",
+                    is_shadow=is_shadow,
+                    throttle_seconds=QUOTE_UNAVAILABLE_TRACE_INTERVAL_S,
+                )
                 continue
             # 死单体检（治生成端幻觉价格的执行侧兜底）：结构性脱锚即置 invalid
             # 终态 + 观测留痕，后续 tick 不再进入评判集（status 条件自然排除）
@@ -376,7 +454,24 @@ async def run_tail_check(
         for code, stop_loss in stop_map.items():
             quote = quotes.get(code)
             price = float(quote["price"]) if quote and quote.get("price") else 0.0
-            if price <= 0:
+            if quote is None or price <= 0:
+                # 止损强检被跳过必须留痕（每日一次，不节流）
+                await _trace_quote_unavailable(
+                    session,
+                    agent_key=agent.agent_key,
+                    plan_id=None,
+                    stock_code=code,
+                    trade_date=trade_date,
+                    now=now,
+                    quote=quote,
+                    detail=(
+                        "实时行情快照缺失，止损强检跳过"
+                        if quote is None
+                        else "停牌或价格无效，止损强检跳过"
+                    ),
+                    is_shadow=is_shadow,
+                    throttle_seconds=None,
+                )
                 continue
             counters["checked"] += 1
             if price > stop_loss:

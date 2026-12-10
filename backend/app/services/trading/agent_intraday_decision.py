@@ -63,6 +63,7 @@ SUPPRESS_NO_ACCOUNT = "no_account"
 SUPPRESS_ORDER_ERROR = "order_error"
 SUPPRESS_POSITION_UNAVAILABLE = "position_unavailable"
 SUPPRESS_PLAN_INVALID = "plan_invalid"
+SUPPRESS_QUOTE_UNAVAILABLE = "quote_unavailable"
 
 # 首 tick 死单体检阈值（计划级 sanity，独立于 L0 逐 tick 触发判定）：
 # 现价高于区间上沿 1.3 倍（追高无意义）/ 低于止损 0.8 倍（深度破位）即死单

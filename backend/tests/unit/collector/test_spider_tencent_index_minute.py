@@ -1,6 +1,6 @@
 """tencent_index_minute 备用指数分钟线渠道单元测试。"""
 
-from datetime import date
+from datetime import date, datetime
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -11,6 +11,14 @@ from collector.spiders.tencent_index_minute import (
 )
 
 _TARGET = date(2026, 12, 9)
+
+
+class _FixedDatetime(datetime):
+    """钉住「今天」为 _TARGET：collect 只收当日分时，非当日短路不发请求。"""
+
+    @classmethod
+    def now(cls, tz=None):  # noqa: ARG002
+        return datetime(2026, 12, 9, 10, 0)
 
 
 def _payload_rows() -> list[str]:
@@ -64,9 +72,17 @@ class TestTencentIndexMinuteCollector:
         )
         resp = MagicMock()
         resp.json.return_value = {"data": {"sh000001": {"data": {"data": ["0930 3630.07 4134536 5650289833.00"]}}}}
-        with patch(
-            "collector.spiders.tencent_index_minute.httpx.get", return_value=resp
-        ) as mock_get:
+        # collect 对非当日目标短路不发请求：now 钉在 _TARGET，不依赖真实时钟
+        # （此前硬编码真实今天，日期滚过 2026-12-09 后测试必挂；子类覆写保留 strptime）
+        with (
+            patch(
+                "collector.spiders.tencent_index_minute.datetime",
+                _FixedDatetime,
+            ),
+            patch(
+                "collector.spiders.tencent_index_minute.httpx.get", return_value=resp
+            ) as mock_get,
+        ):
             raw = await collector.collect(symbols=["sh000001"], trade_date=_TARGET)
         assert mock_get.call_args.kwargs["params"] == {"code": "sh000001"}
         assert len(raw) == 1
@@ -77,7 +93,10 @@ class TestTencentIndexMinuteCollector:
         collector = TencentIndexMinuteCollector(
             {"source": "tencent", "data_type": "index_minute"}
         )
-        raw = await collector.collect(symbols=["sh000001"], trade_date=date(2026, 12, 1))
+        with patch(
+            "collector.spiders.tencent_index_minute.datetime", _FixedDatetime
+        ):
+            raw = await collector.collect(symbols=["sh000001"], trade_date=date(2026, 12, 1))
         assert raw == []
 
     async def test_fetch_error_returns_empty(self) -> None:
