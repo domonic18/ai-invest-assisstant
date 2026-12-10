@@ -35,6 +35,7 @@ export const SUPPRESSION_META: Record<string, string> = {
   order_error: '下单失败',
   position_unavailable: '持仓不可用',
   plan_invalid: '计划失效',
+  quote_unavailable: '行情缺失',
 }
 
 export function fmtPct(value: number | null): string {
@@ -69,6 +70,9 @@ export function observationSummary(item: ApiTradingAgentObservationItem): string
     return `尾盘强检：跌破止损${item.action === 'execute' ? '，强制卖出' : '，仅记录'}`
   }
   if (item.l0Verdict === 'no_action') {
+    if (item.suppressionReason === 'quote_unavailable') {
+      return `行情缺失：${detail ?? '实时快照不可用，本拍未评判'}`
+    }
     if (item.suppressionReason === 'plan_invalid') {
       return `计划失效：${detail ?? '计划与现价严重脱锚，已置失效终态'}`
     }

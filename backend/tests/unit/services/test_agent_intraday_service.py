@@ -615,11 +615,46 @@ class TestRunTick:
         assert row.action == dec.ACTION_SUPPRESS
         assert row.suppression_reason == dec.SUPPRESS_RISK_REJECTED
 
-    async def test_missing_quote_not_evaluated(self) -> None:
-        session = _session(scalars_result=[_plan(id=1)])
-        counters, _order_mock = await self._run(session, _agent("shadow"), [_plan(id=1)], {})
+    async def test_missing_quote_writes_throttled_trace(self) -> None:
+        """行情缺失：本拍不评判但写 quote_unavailable 留痕观测（沉默治理）。"""
+        plan = _plan(id=1)
+        session = _session(scalars_result=[plan])
+        session.scalar = AsyncMock(return_value=0)  # 节流窗口内无已有留痕
+        counters, order_mock = await self._run(session, _agent("shadow"), [plan], {})
+        order_mock.assert_not_called()
         assert counters["evaluated"] == 0
-        assert counters["candidates"] == 0
+        assert counters["quote_unavailable"] == 1
+        row = _observations(session)[0]
+        assert row.plan_id == 1
+        assert row.stock_code == "600000"
+        assert row.l0_verdict == dec.L0_NO_ACTION
+        assert row.trigger_reason is None
+        assert row.action == dec.ACTION_SUPPRESS
+        assert row.suppression_reason == dec.SUPPRESS_QUOTE_UNAVAILABLE
+        assert row.market_snapshot["window"] == "quote_unavailable"
+        assert row.market_snapshot["l0_detail"] == "实时行情快照缺失"
+
+    async def test_suspended_price_zero_traced_as_suspended(self) -> None:
+        """价格无效（停牌/脏数据）：留痕 detail 区分「停牌或价格无效」。"""
+        plan = _plan(id=1)
+        session = _session(scalars_result=[plan])
+        session.scalar = AsyncMock(return_value=0)
+        counters, _ = await self._run(
+            session, _agent("shadow"), [plan], {"600000": {"price": 0.0, "prev_close": 10.0}}
+        )
+        assert counters["evaluated"] == 0
+        assert counters["quote_unavailable"] == 1
+        row = _observations(session)[0]
+        assert row.market_snapshot["l0_detail"] == "停牌或价格无效"
+        assert row.market_snapshot["price"] == 0.0
+
+    async def test_missing_quote_trace_throttled(self) -> None:
+        """节流窗口内已有留痕：不重复写观测，计数器仍递增。"""
+        plan = _plan(id=1)
+        session = _session(scalars_result=[plan])
+        session.scalar = AsyncMock(return_value=1)  # 窗口内已有留痕
+        counters, _ = await self._run(session, _agent("shadow"), [plan], {})
+        assert counters["quote_unavailable"] == 1
         assert _observations(session) == []
 
     async def test_reconcile_runs_on_quiet_tick(self) -> None:
@@ -696,6 +731,29 @@ class TestRunTailCheck:
         assert row.action == dec.ACTION_EXECUTE
         assert row.suppression_reason == dec.SUPPRESS_SHADOW
         assert row.market_snapshot["window"] == "tail_check"
+
+    async def test_tail_check_missing_quote_trace(self) -> None:
+        """尾盘强检遇行情缺失：止损强检跳过并留痕（每日一次，不节流）。"""
+        session = _session(scalars_result=[_plan(id=1, stop_loss=Decimal("9.50"))])
+        with (
+            patch.object(svc.agent_registry, "get_intraday_agents", new=AsyncMock(return_value=[_agent("shadow")])),
+            patch.object(exe.account_service, "resolve_agent_account", AsyncMock(return_value=SimpleNamespace())),
+            patch.object(exe, "execute_agent_order", AsyncMock()) as order_mock,
+        ):
+            counters = await svc.run_tail_check(
+                session,
+                trade_date=_DATE,
+                now=_NOW,
+                quotes={},
+                recorders={},
+            )
+        order_mock.assert_not_called()
+        assert counters["checked"] == 0
+        row = _observations(session)[0]
+        assert row.plan_id is None
+        assert row.stock_code == "600000"
+        assert row.suppression_reason == dec.SUPPRESS_QUOTE_UNAVAILABLE
+        assert "止损强检跳过" in row.market_snapshot["l0_detail"]
 
     async def test_waiting_plan_goes_pending_with_max_wait_days(self) -> None:
         """带 max_wait_days 的计划尾盘未触发 → pending，valid_until 按交易日推进。"""

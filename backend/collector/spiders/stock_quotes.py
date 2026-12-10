@@ -68,4 +68,9 @@ def fetch_realtime_quotes(codes: list[str]) -> dict[str, dict[str, Any]]:
         quotes = {}
     if quotes:
         return quotes
-    return fetch_sina_quotes(codes)
+    fallback = fetch_sina_quotes(codes)
+    if not fallback:
+        # 双源皆空：驻留进程直调不经 celery，不留采集日志——这里必须喊一声，
+        # 否则盘中评判整天静默缺行情（2026-12-09 教训）
+        logger.warning("腾讯与新浪行情均无数据 codes=%s，盘中评判将缺行情", codes)
+    return fallback
