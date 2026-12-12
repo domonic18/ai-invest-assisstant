@@ -6,7 +6,8 @@
   active 行（演化链表 prev_regime_id）；
 - **日度增量核对**：``run_daily_regime_check`` 挂在 18:35 复盘进化内环第三步
   ——对照当前 regime 的 transfer_conditions 逐条核对当日事实，输出
-  maintain / warn / suggest_transfer / suggest_entry（拐点前兆，阶段不切换），
+  maintain / warn / suggest_transfer / suggest_entry（拐点信号，阶段不切换；
+  suggest_entry 受确定性机械信号门门控，见 compute_entry_signals），
   结论落 ``ai_analysis_result``
   (skill_id='market-regime-check') 供 19:30 计划复核互证与周度复盘串联。
   日度只预警不转移，转移以周度重判为准。
@@ -26,6 +27,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.agent_evolution import AgentMarketRegime
+from app.models.market_amount import MarketAmount
+from app.models.market_breadth import MarketBreadth
 from app.services.trading import prediction_metrics
 from app.services.trading.agent_llm_snapshot import record_snapshot
 
@@ -34,7 +37,7 @@ logger = structlog.get_logger(__name__)
 #: 日度核对产出的 skill_id（ai_analysis_result，供 API 与周度复盘串联查询）
 REGIME_CHECK_SKILL_ID = "market-regime-check"
 #: 核对契约版本（prompt/契约调整后旧缓存自动失效）
-CHECK_SCHEMA_VERSION = "1.1.0"
+CHECK_SCHEMA_VERSION = "1.2.0"
 #: LLM 任务槽位（与大盘复盘/预测登记共用绑定）
 TASK_KEY = "market_daily_review"
 
@@ -48,16 +51,33 @@ _FACT_METRICS: tuple[tuple[str, dict[str, Any], str], ...] = (
     ("limit_up_count", {}, "涨停家数"),
 )
 
+# ---------------------------------------------------------------------------
+# 机械信号层阈值（2026-09-28~11-27 共 20 个交易日 staging 校准回放后冻结，勿调）：
+# 前兆路径 A∧B 仅命中 11-26（广度修复拐点前一日），确认路径仅命中 11-27（反超大阳），
+# 崩盘窗 09-28~10-20 全部安静——032 误升级（09-29/10-09/10-13/10-16/10-20）全被剔除。
+# ---------------------------------------------------------------------------
+#: 信号 A：当日成交额/前 5 日均值上限（低于即缩量）
+_SHRINK_TODAY_MAX = 0.95
+#: 信号 A：前一日成交额/再前 5 日均值上限（低于均值才算「连续」缩量）
+_SHRINK_PREV_MAX = 1.0
+#: 信号 B：上涨家数环比最小倍数（翻倍级修复）
+_REPAIR_RATIO_MIN = 2.0
+#: 确认路径：反超日成交额/前 5 日均值下限（量能配合）
+_FLIP_VOLUME_MIN = 1.15
+#: 确认路径：上涨家数占涨跌总家数比例下限（10-09 反超 60.6% 即被此剔除）
+_FLIP_UP_SHARE_MIN = 0.7
+
 
 class RegimeCheckResult(BaseModel):
     """日度增量核对契约（日度只预警，不执行转移）。"""
 
     stance: str = Field(
         description=(
-            "maintain 无转移条件被触发 / warn 条件接近阈值 / suggest_transfer 条件已触发"
-            "建议周度确认转移 / suggest_entry 下降/退潮阶段内出现拐点前兆信号"
-            "（极端地量、缩量止跌、上涨家数反超、主线资金回流、关键位守住），"
-            "提示试探性介入时机（阶段本身不切换，非转移建议）"
+            "maintain 无转移条件被触发 / warn 条件接近阈值或单一弱信号 / suggest_transfer "
+            "条件已触发建议周度确认转移 / suggest_entry 下降/退潮阶段内出现拐点信号"
+            "（仅当机械信号层 entry_allowed=true：连续缩量+广度修复未反超同时成立，"
+            "或广度反超+量能配合+上涨占比达标），提示试探性介入时机"
+            "（阶段本身不切换，非转移建议；entry_allowed=false 时输出会被机械门强制降级 warn）"
         )
     )
     rationale: str = Field(description="一句话结论，必须引用当日具体数值")
@@ -164,13 +184,122 @@ async def _collect_facts(session: AsyncSession, trade_date: date) -> dict[str, f
     return facts
 
 
+async def _entry_signal_inputs(
+    session: AsyncSession, trade_date: date
+) -> tuple[list[tuple[date, float]], list[tuple[date, int | None, int | None]]]:
+    """信号原始数据：全市场成交额近 7 个交易日 + 广度近 2 日（均 ≤ trade_date 倒序）。
+
+    金额必须 7 行：ratio_today 基线用第 1~5 行，ratio_prev 基线用第 2~6 行。
+    """
+    amounts_stmt = (
+        select(MarketAmount.trade_date, MarketAmount.amount)
+        .where(
+            MarketAmount.trade_date <= trade_date,
+            MarketAmount.amount.is_not(None),
+        )
+        .order_by(MarketAmount.trade_date.desc())
+        .limit(7)
+    )
+    amounts = [
+        (row[0], float(row[1])) for row in (await session.execute(amounts_stmt)).all()
+    ]
+    breadth_stmt = (
+        select(MarketBreadth.trade_date, MarketBreadth.up_count, MarketBreadth.down_count)
+        .where(MarketBreadth.trade_date <= trade_date)
+        .order_by(MarketBreadth.trade_date.desc())
+        .limit(2)
+    )
+    breadth = [
+        (row[0], row[1], row[2]) for row in (await session.execute(breadth_stmt)).all()
+    ]
+    return amounts, breadth
+
+
+def compute_entry_signals(
+    amounts: list[tuple[date, float]],
+    breadth: list[tuple[date, int | None, int | None]],
+) -> dict[str, Any]:
+    """机械信号层（纯函数，阈值见模块常量注释）：判定 suggest_entry 是否被允许。
+
+    - 前兆路径 A∧B：连续两日缩量（逐日收缩）＋上涨家数翻倍修复但未反超——
+      地量阴跌里广度先于价格修复的拐点前一日特征（11-26 型）；
+    - 确认路径：广度反超＋量能配合＋上涨占比达标——反超大阳日（11-27 型）。
+
+    数据不足或金额/广度日期错位时全 False 保守（宁可缺核对，不虚发结论）。
+    """
+    signals: dict[str, Any] = {
+        "inputs": {
+            "ratio5_today": None,
+            "ratio5_prev": None,
+            "up_today": None,
+            "down_today": None,
+            "up_prev": None,
+        },
+        "vol_shrink_consecutive": False,
+        "breadth_repair_unflipped": False,
+        "flip_confirmed": False,
+        "entry_allowed": False,
+        "signal_data_missing": True,
+    }
+    if len(amounts) < 7 or len(breadth) < 2:
+        return signals
+    if breadth[0][0] != amounts[0][0] or breadth[1][0] != amounts[1][0]:
+        return signals
+    up_t, down_t = breadth[0][1], breadth[0][2]
+    up_p, down_p = breadth[1][1], breadth[1][2]
+    if up_t is None or down_t is None or up_p is None or down_p is None:
+        return signals
+    amounts_t = [amt for _d, amt in amounts]
+    base_t = sum(amounts_t[1:6]) / 5
+    base_prev = sum(amounts_t[2:7]) / 5
+    if base_t <= 0 or base_prev <= 0:
+        return signals
+    ratio_t = amounts_t[0] / base_t
+    ratio_prev = amounts_t[1] / base_prev
+
+    vol_shrink = (
+        ratio_t < _SHRINK_TODAY_MAX
+        and ratio_prev < _SHRINK_PREV_MAX
+        and ratio_t < ratio_prev
+    )
+    repair = up_t >= _REPAIR_RATIO_MIN * up_p and up_t < down_t
+    up_share = up_t / (up_t + down_t) if (up_t + down_t) > 0 else 0.0
+    flip_confirmed = (
+        up_t > down_t and ratio_t >= _FLIP_VOLUME_MIN and up_share >= _FLIP_UP_SHARE_MIN
+    )
+    signals["inputs"] = {
+        "ratio5_today": round(ratio_t, 3),
+        "ratio5_prev": round(ratio_prev, 3),
+        "up_today": up_t,
+        "down_today": down_t,
+        "up_prev": up_p,
+    }
+    signals.update(
+        vol_shrink_consecutive=vol_shrink,
+        breadth_repair_unflipped=repair,
+        flip_confirmed=flip_confirmed,
+        entry_allowed=(vol_shrink and repair) or flip_confirmed,
+        signal_data_missing=False,
+    )
+    return signals
+
+
+async def _entry_signals(session: AsyncSession, trade_date: date) -> dict[str, Any]:
+    amounts, breadth = await _entry_signal_inputs(session, trade_date)
+    return compute_entry_signals(amounts, breadth)
+
+
 def _check_prompt(
-    regime: AgentMarketRegime, facts: dict[str, float | None], trade_date: date
+    regime: AgentMarketRegime,
+    facts: dict[str, float | None],
+    signals: dict[str, Any],
+    trade_date: date,
 ) -> str:
     days = (trade_date - regime.started_at).days
     conditions = json.dumps(
         regime.transfer_conditions or {}, ensure_ascii=False, sort_keys=True
     )
+    sig_inputs = signals["inputs"]
     return (
         "你是市场阶段（Market Regime）日度核对器。任务：对照当前阶段的转移条件"
         "逐条核对当日事实，输出 JSON。日度只预警不转移——转移以周五周度复盘重判为准。\n\n"
@@ -180,13 +309,23 @@ def _check_prompt(
         f"- 进入日：{regime.started_at.isoformat()}（已存续 {days} 个自然日）\n"
         f"- 转移/证伪条件：{conditions}\n\n"
         f"## 当日事实（{trade_date.isoformat()}）\n{_facts_text(facts)}\n\n"
+        "## 机械信号层（确定性计算，独立于你的判断，勿自行复算）\n"
+        f"- 连续缩量 vol_shrink_consecutive：{signals['vol_shrink_consecutive']}\n"
+        f"- 广度修复未反超 breadth_repair_unflipped：{signals['breadth_repair_unflipped']}\n"
+        f"- 反超确认 flip_confirmed：{signals['flip_confirmed']}\n"
+        f"- entry_allowed：{signals['entry_allowed']}\n"
+        f"- 数值：成交额/前5日均值 今日 {sig_inputs['ratio5_today']}（昨日 "
+        f"{sig_inputs['ratio5_prev']}）；上涨 {sig_inputs['up_today']} 家（前一日 "
+        f"{sig_inputs['up_prev']}）/ 下跌 {sig_inputs['down_today']} 家\n\n"
         "## 判定规则\n"
         "1. maintain：所有转移条件均未被触发；\n"
-        "2. suggest_entry：不构成转移，但当日出现拐点前兆信号——极端地量（成交额"
-        "显著低于近 5 日均值）、缩量止跌（跌不动）、上涨家数反超下跌家数、主线"
-        "板块资金明显回流、或关键支撑位缩量守住；仅在下降/退潮类阶段内输出，"
-        "表示「试探性介入时机前兆」，不是转移建议；\n"
-        "3. warn：至少一条条件接近阈值（数值进入阈值 80% 区间）或出现方向背离；\n"
+        "2. suggest_entry：仅当 entry_allowed=true 时允许——前兆路径＝连续缩量与"
+        "广度修复未反超同时成立（地量阴跌里广度先于价格修复的拐点前一日），"
+        "确认路径＝反超确认成立（广度反超＋量能配合＋上涨占比达标）；"
+        "entry_allowed=false 时仍输出 suggest_entry 会被机械门强制降级为 warn；"
+        "仅在下降/退潮类阶段内输出，表示「试探性介入时机」，不是转移建议；\n"
+        "3. warn：单一弱信号（连续缩量与广度修复只有其一成立，或反超未获量能/占比确认），"
+        "或至少一条条件接近阈值（数值进入阈值 80% 区间）或出现方向背离——预警但不建议介入；\n"
         "4. suggest_transfer：至少一条条件已触发，或当日结构明显与阶段定义矛盾；\n"
         "5. rationale 必须引用当日具体数值；suggest_transfer 时给出建议的 phase/"
         "phase_label/new_transfer_conditions，其余场景保持空。\n"
@@ -204,7 +343,8 @@ async def run_daily_regime_check(session: AsyncSession, *, trade_date: date) -> 
         return None
 
     facts = await _collect_facts(session, trade_date)
-    prompt = _check_prompt(regime, facts, trade_date)
+    signals = await _entry_signals(session, trade_date)
+    prompt = _check_prompt(regime, facts, signals, trade_date)
     meta: dict[str, Any] = {}
     result = await run_structured(
         session,
@@ -213,6 +353,15 @@ async def run_daily_regime_check(session: AsyncSession, *, trade_date: date) -> 
         task_key=TASK_KEY,
         meta_out=meta,
     )
+    if result.stance == "suggest_entry" and not signals["entry_allowed"]:
+        result.stance = "warn"
+        result.rationale += "；机械信号门未达（suggest_entry→warn）"
+        logger.info(
+            "regime_entry_clamped",
+            trade_date=trade_date.isoformat(),
+            regime_id=regime.id,
+            signals=signals,
+        )
 
     structured: dict[str, Any] = {
         "trade_date": trade_date.isoformat(),
@@ -222,6 +371,7 @@ async def run_daily_regime_check(session: AsyncSession, *, trade_date: date) -> 
         "triggered_condition": result.triggered_condition,
         "suggested_phase": result.suggested_phase,
         "facts": facts,
+        "signals": signals,
     }
     input_hash = hashlib.sha256(
         f"{REGIME_CHECK_SKILL_ID}:{CHECK_SCHEMA_VERSION}:{trade_date.isoformat()}".encode()
