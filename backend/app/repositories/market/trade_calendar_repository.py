@@ -36,6 +36,23 @@ async def get_range(
     return list((await session.execute(stmt)).scalars().all())
 
 
+async def get_prev_trading_day(
+    session: AsyncSession, day: date, market: str = "cn"
+) -> MarketTradeCalendar | None:
+    """查询 day 当日或之前最近的交易日行（含当日），无覆盖返回 None。"""
+    stmt = (
+        select(MarketTradeCalendar)
+        .where(
+            MarketTradeCalendar.calendar_date <= day,
+            MarketTradeCalendar.is_trading.is_(True),
+            MarketTradeCalendar.market == market,
+        )
+        .order_by(MarketTradeCalendar.calendar_date.desc())
+        .limit(1)
+    )
+    return (await session.execute(stmt)).scalar_one_or_none()
+
+
 async def get_next_trading_day(
     session: AsyncSession, day: date, market: str = "cn"
 ) -> MarketTradeCalendar | None:

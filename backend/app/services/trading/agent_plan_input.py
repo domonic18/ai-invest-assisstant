@@ -10,7 +10,7 @@ agent 经验记忆（``agent_memory`` active 条目）+ 候选价格锚点（治
 
 import asyncio
 from contextlib import nullcontext
-from datetime import date, datetime
+from datetime import date
 from typing import Any
 
 import structlog
@@ -22,10 +22,7 @@ from app.core.clock import get_as_of_date
 from app.models.agent_trading import AgentStockSelection
 from app.models.market_anomaly import StockAnomaly
 from app.models.paper_trade import PaperTradeExecution, TradingAgent
-from app.repositories.market.kline_repository import (
-    fetch_daily_bars_multi,
-    upsert_daily_bars,
-)
+from app.repositories.market import trade_calendar_repository
 from app.repositories.review import ai_analysis_repository
 from app.services.review.market_review_generator import (
     SKILL_ID as MARKET_REVIEW_SKILL_ID,
@@ -33,6 +30,7 @@ from app.services.review.market_review_generator import (
 from app.services.review.market_review_service import ReviewInputDataNotReadyError
 from app.services.trading import agent_methodology
 from app.services.trading.agent_run_recorder import AgentRunRecorder
+from app.services.trading.anchor_qfq_fetcher import fetch_qfq_daily
 from app.services.trading.paper_trade_converters import SIDE_BUY, SIDE_SELL
 
 logger = structlog.get_logger(__name__)
@@ -45,10 +43,8 @@ _MANUAL_REMOVED_WINDOW_DAYS = 14
 _MEMORY_TOP_N_PER_DOMAIN = 10
 #: 锚点日 K 根数（ma5/ma10/ma20 + 20 日高低点位，方案 #11 §6.3 由 6 根扩为 20 根）
 _ANCHOR_BAR_LIMIT = 20
-#: 锚点兜底现拉时的落库根数（末 250 根 ≈ 一年历史，补足个股页历史 K 线）
-_ANCHOR_STORE_BAR_LIMIT = 250
-#: 新浪日 K 单标的现拉超时（秒）——超时按缺失处理，不阻塞计划生成
-_ANCHOR_FETCH_TIMEOUT_SECONDS = 30.0
+#: 锚点现拉并发上限（全候选现拉 qfq，防源端限流）
+_ANCHOR_FETCH_CONCURRENCY = 5
 #: 竞价成交额趋势回看交易日数（开盘前资金活跃度）
 _AUCTION_DAYS = 5
 #: 长线三支柱：趋势筛选候选条数上限
@@ -124,38 +120,13 @@ async def _manual_removed_codes(
     return [code for code in rows.scalars().all()]
 
 
-def _anchors_from_bars(bars: list[Any]) -> dict[str, Any] | None:
-    """升序日 K 序列 → 价格锚点（close/prev_close/均线族/20 日高低点）。
+def _anchor_from_rows(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """前复权日 K 行（升序 dict）→ 价格锚点（close/prev_close/均线族/20 日高低点）。
 
     ma5/ma10/ma20 需满对应根数收盘，不足为 None；high_20/low_20 取现有
     K 线的 20 日极值（不足 20 根时为已覆盖区间的极值，bars_used 标注根数）。
     无收盘价返回 None（prompt 按可用锚点推导，缺项不许编）。
     """
-    closes = [float(bar.close) for bar in bars if bar.close is not None]
-    if not closes:
-        return None
-    highs = [float(bar.high) for bar in bars if bar.high is not None]
-    lows = [float(bar.low) for bar in bars if bar.low is not None]
-
-    def _ma(n: int) -> float | None:
-        window = closes[-n:]
-        return round(sum(window) / len(window), 4) if len(window) >= n else None
-
-    return {
-        "close": closes[-1],
-        "prev_close": closes[-2] if len(closes) >= 2 else None,
-        "ma5": _ma(5),
-        "ma10": _ma(10),
-        "ma20": _ma(20),
-        "high_20": max(highs) if highs else None,
-        "low_20": min(lows) if lows else None,
-        "bars_used": len(closes),
-        "last_bar_date": bars[-1].trade_date.isoformat(),
-    }
-
-
-def _anchor_from_rows(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """现拉日 K 行（升序 dict）→ 价格锚点，形状同 ``_anchors_from_bars``。"""
     closes = [float(row["close"]) for row in rows if row.get("close") is not None]
     if not closes:
         return None
@@ -179,88 +150,47 @@ def _anchor_from_rows(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
     }
 
 
-async def _fetch_and_store_sina_daily(session: AsyncSession, code: str) -> list[dict[str, Any]]:
-    """现拉新浪日 K 并 upsert 落库（锚点兜底补数，顺手补采集缺口）。
-
-    落库末 250 根（约一年历史），供个股页历史 K 线直接可读；返回值只给末
-    ``_ANCHOR_BAR_LIMIT`` 根供锚点计算。
-
-    调用方捕获一切异常按缺失处理；单标的超时/源失败不阻塞计划生成。
-    回放子树（as-of 已设置）：现拉的是「真实当下」的全历史，须先截断到截至日
-    再取末 N 根（先 tail 会整段落在未来）；且不回写 public（回放不做采集副作用）。
-    """
-    import akshare as ak  # type: ignore[import-untyped]
-
-    prefix = "sh" if code.startswith("6") else "sz"
-    df = await asyncio.wait_for(
-        asyncio.to_thread(ak.stock_zh_a_daily, symbol=f"{prefix}{code}"),
-        timeout=_ANCHOR_FETCH_TIMEOUT_SECONDS,
-    )
-    if df is None or df.empty:
-        return []
-    as_of = get_as_of_date()
-    rows: list[dict[str, Any]] = []
-    # 回放只取锚点所需小尾（不落库）；正常链路落 250 根供个股页历史 K 线
-    tail_n = _ANCHOR_BAR_LIMIT * 3 if as_of is not None else _ANCHOR_STORE_BAR_LIMIT
-    for _, row in df.tail(tail_n).iterrows():
-        trade_date = row.get("date")
-        if isinstance(trade_date, datetime):
-            trade_date = trade_date.date()
-        if not isinstance(trade_date, date):
-            continue
-        if as_of is not None and trade_date > as_of:
-            continue
-        rows.append(
-            {
-                "stock_code": code,
-                "trade_date": trade_date,
-                "open": row.get("open"),
-                "high": row.get("high"),
-                "low": row.get("low"),
-                "close": row.get("close"),
-                "volume": int(row["volume"]) if row.get("volume") is not None else None,
-                "amount": row.get("amount"),
-                "amplitude": None,
-                "change_pct": None,
-                "turnover_rate": float(row["turnover"]) * 100
-                if row.get("turnover") is not None
-                else None,
-            }
-        )
-    if as_of is not None:
-        return rows[-_ANCHOR_BAR_LIMIT:]
-    await upsert_daily_bars(session, rows)
-    return rows[-_ANCHOR_BAR_LIMIT:]
-
-
 async def _price_anchors(
     session: AsyncSession, codes: list[str], trade_date: date
 ) -> tuple[dict[str, dict[str, Any]], list[str]]:
     """候选标的价格锚点（区间/止损的锚点值由代码供给，治幻觉价格根因）。
 
-    库内日 K 优先；缺失标的现拉新浪日 K 并 upsert（候选多来自涨停池/异动池，
-    不在日 K 采集宇宙内）。仍无锚点的标的随 missing 返回，由调用方
-    从输入剔除——无锚点禁止出计划（fail-fast 数据契约）。
+    全候选一律现拉前复权日 K（``fetch_qfq_daily``）：统一复权基准 + 新鲜度
+    由源保证，不再依赖「候选是否恰好落在日 K 采集宇宙内」。期望末柱日：
+    live = trade_date（19:30 链路时 A 股已收盘）；回放 = ≤as_of 的最近
+    交易日（交易日历解析）。双保险——源返回末柱 != 期望日同样判缺失
+    （残柱/停牌/源延迟一律 unanchored，宁缺毋假，不做未复权降级）。
     """
     unique = sorted(set(codes))
     if not unique:
         return {}, []
-    bars_by_code = await fetch_daily_bars_multi(
-        session, unique, end_date=trade_date, limit=_ANCHOR_BAR_LIMIT
-    )
-    anchors = {
-        code: anchor
-        for code in unique
-        if (bars := bars_by_code.get(code)) and (anchor := _anchors_from_bars(bars))
-    }
-    for code in [c for c in unique if c not in anchors]:
-        try:
-            rows = await _fetch_and_store_sina_daily(session, code)
-        except Exception as exc:  # noqa: BLE001 —— 兜底源失败按缺失处理
-            logger.warning("plan_anchor_fetch_failed", stock_code=code, error=str(exc))
-            continue
-        if anchor := _anchor_from_rows(rows):
-            anchors[code] = anchor
+    expected_day = trade_date
+    if get_as_of_date() is not None:
+        prev = await trade_calendar_repository.get_prev_trading_day(session, trade_date)
+        if prev is not None:
+            expected_day = prev.calendar_date
+        else:
+            logger.warning("plan_anchor_calendar_missing", trade_date=trade_date.isoformat())
+
+    semaphore = asyncio.Semaphore(_ANCHOR_FETCH_CONCURRENCY)
+
+    async def _one(code: str) -> tuple[str, dict[str, Any] | None]:
+        async with semaphore:
+            try:
+                rows = await fetch_qfq_daily(
+                    code, end_date=expected_day, limit=_ANCHOR_BAR_LIMIT
+                )
+            except Exception as exc:  # noqa: BLE001 —— 兜底源失败按缺失处理
+                logger.warning("plan_anchor_qfq_failed", stock_code=code, error=str(exc))
+                return code, None
+        anchor = _anchor_from_rows(rows)
+        if anchor is None or anchor["last_bar_date"] != expected_day.isoformat():
+            return code, None
+        anchor["adjusted"] = "qfq"
+        return code, anchor
+
+    results = await asyncio.gather(*(_one(code) for code in unique))
+    anchors = {code: anchor for code, anchor in results if anchor is not None}
     return anchors, [c for c in unique if c not in anchors]
 
 
@@ -689,7 +619,7 @@ async def collect_plan_input(
     async with (
         recorder.step(
             "input.price_anchors",
-            "候选价格锚点（库内日 K 优先，缺失现拉兜底）",
+            "候选价格锚点（前复权现拉，宁缺毋假）",
             payload_builder=lambda: {
                 "codes": sorted(anchors),
                 "unanchored_codes": unanchored,
