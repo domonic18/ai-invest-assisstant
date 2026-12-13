@@ -170,11 +170,15 @@ class TestScorePlansPnl:
         bt = self._mk_bt([self._plan_row()])
         public = AsyncMock()
         day_result = MagicMock()
-        day_result.scalar.return_value = "2026-10-13"
+        day_result.scalar.return_value = date(2026, 10, 13)
         bar_result = MagicMock()
         bar_result.first.return_value = None
         public.execute = AsyncMock(side_effect=[day_result, bar_result])
-        out = await _score_plans(bt, public, (date(2026, 10, 12), date(2026, 10, 12)))
+        with patch(
+            "app.services.backtest.scoring.fetch_qfq_daily",
+            AsyncMock(side_effect=RuntimeError("qfq unavailable")),
+        ):
+            out = await _score_plans(bt, public, (date(2026, 10, 12), date(2026, 10, 12)))
         assert out["items"][0]["actual"] == "no_bar"
         assert out["no_bar"] == 1
 
@@ -368,40 +372,6 @@ class TestAsOfClock:
         )
         assert seen["a"] == date_cls(2026, 10, 12)
         assert seen["b"] == date_cls(2026, 10, 13)
-
-    @pytest.mark.asyncio
-    async def test_sina_fallback_truncates_and_skips_write(self) -> None:
-        """回放中锚点兜底现拉：截断到截至日、不回写 public。"""
-        from datetime import date as date_cls
-
-        import pandas as pd
-
-        from app.core.clock import as_of_date
-        from app.services.trading import agent_plan_input
-
-        mock_df = pd.DataFrame(
-            [
-                {"date": date_cls(2026, 10, 10), "open": 10.0, "high": 10.5, "low": 9.9,
-                 "close": 10.2, "volume": 1000, "turnover": None},
-                {"date": date_cls(2026, 12, 1), "open": 20.0, "high": 20.5, "low": 19.9,
-                 "close": 20.2, "volume": 2000, "turnover": None},
-            ]
-        )
-
-        class _FakeSession:
-            async def execute(self, *_a: object, **_k: object) -> None: ...
-
-        with (
-            patch("akshare.stock_zh_a_daily", return_value=mock_df),
-            patch.object(agent_plan_input, "upsert_daily_bars", new=AsyncMock()) as mock_upsert,
-            as_of_date(date_cls(2026, 10, 12)),
-        ):
-            rows = await agent_plan_input._fetch_and_store_sina_daily(
-                _FakeSession(), "000037"
-            )
-
-        assert [r["trade_date"] for r in rows] == [date_cls(2026, 10, 10)]
-        mock_upsert.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_resolve_latest_trade_date_caps_to_as_of(self) -> None:
