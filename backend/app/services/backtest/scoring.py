@@ -10,19 +10,45 @@ from collections import Counter
 from datetime import date
 from typing import Any
 
+import structlog
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.database import AsyncSessionLocal
+from app.services.trading.anchor_qfq_fetcher import fetch_qfq_daily
+
+logger = structlog.get_logger(__name__)
 
 SUSPICIOUS_DEVIATION = 0.25
 
 
 def _is_suspicious(zone_low: float, zone_high: float, ohlc: list[float]) -> bool:
-    """买区与当日行情明显错位（>25%）：多为除权/坏行，剔出损益汇总。"""
+    """买区与当日行情明显错位（>25%）：疑数据异常/停牌残留，剔出损益汇总。"""
     typical = (ohlc[0] + ohlc[3]) / 2
     ref = (zone_low + zone_high) / 2
     return abs(typical - ref) / ref > SUSPICIOUS_DEVIATION
+
+
+async def _fetch_exec_day_qfq(
+    cache: dict[tuple[str, str], list[dict[str, Any]] | None],
+    code: str,
+    exec_day: date,
+) -> dict[str, Any] | None:
+    """public 缺柱时的执行日补数：现拉 qfq 取执行日行（同股同日只拉一次）。
+
+    拉到但无该日行（停牌）→ None（停牌本就无法成交，计 no_bar 语义正确）。
+    """
+    key = (code, exec_day.isoformat())
+    if key not in cache:
+        try:
+            cache[key] = await fetch_qfq_daily(code, end_date=exec_day, limit=10)
+        except Exception as exc:  # noqa: BLE001 —— 补数失败按缺柱处理
+            logger.warning(
+                "score_qfq_backfill_failed", stock_code=code, exec_day=key[1], error=str(exc)
+            )
+            cache[key] = None
+    rows = cache[key] or []
+    return next((r for r in rows if r["trade_date"] == exec_day), None)
 
 
 async def _next_trading_day(public: AsyncSession, d: date) -> date | None:
@@ -103,6 +129,7 @@ async def _score_plans(
 
     items: list[dict[str, Any]] = []
     pnl_values: list[float] = []
+    qfq_cache: dict[tuple[str, str], list[dict[str, Any]] | None] = {}
     for p in plans:
         item = {k: v for k, v in dict(p).items()}
         item["plan_date"] = str(item["plan_date"])
@@ -125,17 +152,22 @@ async def _score_plans(
             )
         ).first()
         if bar is None:
-            item["actual"] = "no_bar"
-            items.append(item)
-            continue
-        ohlc = [float(bar.open), float(bar.high), float(bar.low), float(bar.close)]
+            row = await _fetch_exec_day_qfq(qfq_cache, p["stock_code"], nxt)
+            if row is None:
+                item["actual"] = "no_bar"
+                items.append(item)
+                continue
+            ohlc = [float(row["open"]), float(row["high"]), float(row["low"]), float(row["close"])]
+            item["bar_source"] = "qfq_live"
+        else:
+            ohlc = [float(bar.open), float(bar.high), float(bar.low), float(bar.close)]
         item["actual_ohlc"] = ohlc
         if p["plan_type"] != "buy" or p["buy_zone_high"] is None:
             items.append(item)
             continue
         zone_low, zone_high = float(p["buy_zone_low"] or 0), float(p["buy_zone_high"])
         if _is_suspicious(zone_low, zone_high, ohlc):
-            item["suspicious"] = "买区与行情偏离>25%（疑除权/坏行），不计损益"
+            item["suspicious"] = "买区与行情偏离>25%（疑数据异常/停牌残留），不计损益"
             items.append(item)
             continue
         touched = ohlc[2] <= zone_high

@@ -882,103 +882,92 @@ class TestValidatePrices:
 
 @pytest.mark.unit
 class TestPriceAnchors:
-    """锚点供数：库内优先、缺失现拉 upsert、兜底失败按缺失。"""
+    """锚点供数：全候选现拉 qfq，末柱新鲜度双保险，失败按缺失（宁缺毋假）。"""
+
+    @staticmethod
+    def _qfq_rows(last_day: date, n: int = 20) -> list[dict]:
+        return [
+            {
+                "stock_code": "002913",
+                "trade_date": date.fromordinal(last_day.toordinal() - (n - 1 - i)),
+                "open": 10.0 + i,
+                "high": 10.5 + i,
+                "low": 9.5 + i,
+                "close": 10.0 + i,
+                "volume": 1000,
+                "amount": None,
+            }
+            for i in range(n)
+        ]
 
     @pytest.mark.asyncio
-    async def test_reads_db_bars_first(self) -> None:
-        bars = [
-            SimpleNamespace(close=10.0 + i, high=10.0 + i, low=9.5 + i, trade_date=_TRADE_DATE)
-            for i in range(5)
-        ]
+    async def test_qfq_rows_become_anchor(self) -> None:
+        rows = self._qfq_rows(_TRADE_DATE)
         session = AsyncMock()
         with patch(
-            "app.services.trading.agent_plan_input.fetch_daily_bars_multi",
-            AsyncMock(return_value={"600000": bars}),
-        ):
-            anchors, missing = await agent_plan_input._price_anchors(
-                session, ["600000"], _TRADE_DATE
-            )
-        assert missing == []
-        assert anchors["600000"]["close"] == 14.0
-        assert anchors["600000"]["prev_close"] == 13.0
-        assert anchors["600000"]["ma5"] == 12.0
-        assert anchors["600000"]["high_20"] == 14.0
-        assert anchors["600000"]["low_20"] == 9.5
-
-    @pytest.mark.asyncio
-    async def test_missing_code_fetched_and_upserted(self) -> None:
-        rows = [
-            {"close": 10.0 + i, "trade_date": _TRADE_DATE, "volume": None}
-            for i in range(5)
-        ]
-        session = AsyncMock()
-        with (
-            patch(
-                "app.services.trading.agent_plan_input.fetch_daily_bars_multi",
-                AsyncMock(return_value={}),
-            ),
-            patch(
-                "app.services.trading.agent_plan_input._fetch_and_store_sina_daily",
-                AsyncMock(return_value=rows),
-            ) as fetch_mock,
+            "app.services.trading.agent_plan_input.fetch_qfq_daily",
+            AsyncMock(return_value=rows),
         ):
             anchors, missing = await agent_plan_input._price_anchors(
                 session, ["002913"], _TRADE_DATE
             )
-        fetch_mock.assert_awaited_once()
         assert missing == []
-        assert anchors["002913"]["close"] == 14.0
-        assert anchors["002913"]["ma5"] == 12.0
+        assert anchors["002913"]["close"] == 29.0
+        assert anchors["002913"]["prev_close"] == 28.0
+        assert anchors["002913"]["ma5"] == 27.0
+        assert anchors["002913"]["high_20"] == 29.5
+        assert anchors["002913"]["low_20"] == 9.5
+        assert anchors["002913"]["adjusted"] == "qfq"
+        assert anchors["002913"]["last_bar_date"] == _TRADE_DATE.isoformat()
 
     @pytest.mark.asyncio
-    async def test_sina_fallback_stores_full_window_but_returns_anchor_rows(self) -> None:
-        """锚点兜底现拉落库整段历史（个股页可读），返回值只给锚点所需末几根。"""
-        import pandas as pd
+    async def test_stale_last_bar_reports_missing(self) -> None:
+        """末柱陈旧（源返回旧数据/停牌残留）判缺失——宁缺毋假。"""
+        rows = self._qfq_rows(date(2026, 7, 10))
+        session = AsyncMock()
+        with patch(
+            "app.services.trading.agent_plan_input.fetch_qfq_daily",
+            AsyncMock(return_value=rows),
+        ):
+            anchors, missing = await agent_plan_input._price_anchors(
+                session, ["002913"], _TRADE_DATE
+            )
+        assert anchors == {}
+        assert missing == ["002913"]
 
-        base = date(2025, 1, 1)
-        rows = [
-            {
-                "date": date.fromordinal(base.toordinal() + i),
-                "open": 10.0 + i,
-                "high": 11.0 + i,
-                "low": 9.0 + i,
-                "close": 10.0 + i,
-                "volume": 1000,
-                "amount": 10000.0,
-                "turnover": 0.01,
-            }
-            for i in range(300)
-        ]
+    @pytest.mark.asyncio
+    async def test_replay_expected_day_from_trade_calendar(self) -> None:
+        """回放口径：期望末柱日 = ≤截至日的最近交易日（交易日历解析）。"""
+        from app.core.clock import as_of_date
+
+        rows = self._qfq_rows(date(2026, 7, 10))
+        fetch_mock = AsyncMock(return_value=rows)
         session = AsyncMock()
         with (
-            patch("akshare.stock_zh_a_daily", return_value=pd.DataFrame(rows)),
+            as_of_date(date(2026, 7, 12)),
             patch(
-                "app.services.trading.agent_plan_input.upsert_daily_bars",
-                AsyncMock(),
-            ) as upsert_mock,
+                "app.repositories.market.trade_calendar_repository.get_prev_trading_day",
+                AsyncMock(return_value=SimpleNamespace(calendar_date=date(2026, 7, 10))),
+            ),
+            patch(
+                "app.services.trading.agent_plan_input.fetch_qfq_daily",
+                fetch_mock,
+            ),
         ):
-            anchor_rows = await agent_plan_input._fetch_and_store_sina_daily(
-                session, "002837"
+            anchors, missing = await agent_plan_input._price_anchors(
+                session, ["002913"], date(2026, 7, 12)
             )
-
-        stored = upsert_mock.await_args.args[1]
-        assert len(stored) == 250
-        assert stored[-1]["trade_date"] == date.fromordinal(base.toordinal() + 299)
-        assert len(anchor_rows) == 20
-        assert anchor_rows[-1]["close"] == 10.0 + 299
+        assert fetch_mock.await_args.kwargs["end_date"] == date(2026, 7, 10)
+        assert missing == []
+        assert anchors["002913"]["last_bar_date"] == "2026-07-10"
+        assert anchors["002913"]["adjusted"] == "qfq"
 
     @pytest.mark.asyncio
     async def test_fetch_failure_reports_missing(self) -> None:
         session = AsyncMock()
-        with (
-            patch(
-                "app.services.trading.agent_plan_input.fetch_daily_bars_multi",
-                AsyncMock(return_value={}),
-            ),
-            patch(
-                "app.services.trading.agent_plan_input._fetch_and_store_sina_daily",
-                AsyncMock(side_effect=RuntimeError("sina down")),
-            ),
+        with patch(
+            "app.services.trading.agent_plan_input.fetch_qfq_daily",
+            AsyncMock(side_effect=RuntimeError("ifzq down")),
         ):
             anchors, missing = await agent_plan_input._price_anchors(
                 session, ["002913"], _TRADE_DATE

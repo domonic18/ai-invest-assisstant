@@ -27,6 +27,7 @@ from datetime import date
 from sqlalchemy import text
 
 from app.core.database import AsyncSessionLocal
+from app.services.trading.anchor_qfq_fetcher import fetch_qfq_daily
 
 # 恢复插入必须父表在前（amendment.plan_id → agent_trade_plan 等 FK）
 BAK_TABLES = [
@@ -223,10 +224,24 @@ async def phase_day(iso: str, force_weekly: bool = False) -> None:
 
 
 def _is_suspicious(zone_low: float, zone_high: float, ohlc: list[float]) -> bool:
-    """买区与当日行情明显错位（>25%）：多为除权/坏行，剔出损益汇总。"""
+    """买区与当日行情明显错位（>25%）：疑数据异常/停牌残留，剔出损益汇总。"""
     typical = (ohlc[0] + ohlc[3]) / 2
     ref = (zone_low + zone_high) / 2
     return abs(typical - ref) / ref > 0.25
+
+
+async def _fetch_exec_day_qfq(
+    cache: dict[str, list[dict] | None], code: str, exec_day: date
+) -> dict | None:
+    """public 缺柱时的执行日补数（与 backtest/scoring.py 同口径）。"""
+    if code not in cache:
+        try:
+            cache[code] = await fetch_qfq_daily(code, end_date=exec_day, limit=10)
+        except Exception as exc:  # noqa: BLE001 —— 补数失败按缺柱处理
+            print(f"[score] qfq backfill failed {code}@{exec_day}: {exc}", flush=True)
+            cache[code] = None
+    rows = cache[code] or []
+    return next((r for r in rows if r["trade_date"] == exec_day), None)
 
 
 async def phase_score() -> None:
@@ -292,6 +307,7 @@ async def phase_score() -> None:
             )
         ).mappings()
         scored = []
+        qfq_cache: dict[str, list[dict] | None] = {}
         for p in plans:
             item = dict(p)
             nxt = (
@@ -317,16 +333,26 @@ async def phase_score() -> None:
                 )
             ).first()
             if bar is None:
-                item["actual"] = "no_bar"
-                scored.append(item)
-                continue
-            ohlc = [float(bar.open), float(bar.high), float(bar.low), float(bar.close)]
+                row = await _fetch_exec_day_qfq(qfq_cache, p["stock_code"], nxt)
+                if row is None:
+                    item["actual"] = "no_bar"
+                    scored.append(item)
+                    continue
+                ohlc = [
+                    float(row["open"]),
+                    float(row["high"]),
+                    float(row["low"]),
+                    float(row["close"]),
+                ]
+                item["bar_source"] = "qfq_live"
+            else:
+                ohlc = [float(bar.open), float(bar.high), float(bar.low), float(bar.close)]
             item["actual_ohlc"] = ohlc
             if p["plan_type"] == "buy" and p["buy_zone_high"] is not None:
                 zone_low = float(p["buy_zone_low"] or 0)
                 zone_high = float(p["buy_zone_high"])
                 if _is_suspicious(zone_low, zone_high, ohlc):
-                    item["suspicious"] = "买区与行情偏离>25%（疑除权/坏行），不计损益"
+                    item["suspicious"] = "买区与行情偏离>25%（疑数据异常/停牌残留），不计损益"
                     scored.append(item)
                     continue
                 touched = ohlc[2] <= zone_high
