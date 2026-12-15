@@ -205,6 +205,25 @@ async def _validate_codes(
     return content, dropped
 
 
+def _basis_dates(anchors: dict[str, dict[str, Any]]) -> dict[str, date]:
+    """锚点末柱日 → 价位 raw 基准日（{代码: 基准日}）。
+
+    计划价位由锚点推导（锚点为前复权序列，生成当晚归一化到当日 → 价位的
+    raw 基准即锚点末柱日）：live = plan_date，回放 = ≤as_of 的最近交易日
+    （比 plan_date 更准）。盘中跨除权比价按该基准折算。
+    """
+    out: dict[str, date] = {}
+    for code, anchor in anchors.items():
+        raw = anchor.get("last_bar_date")
+        if not raw:
+            continue
+        try:
+            out[code] = date.fromisoformat(str(raw))
+        except ValueError:
+            continue
+    return out
+
+
 def _validate_prices(
     content: AgentDailyPlanContent,
     anchors: dict[str, dict[str, Any]],
@@ -512,6 +531,7 @@ async def generate_daily_plan(
                     trade_date=resolved,
                     content=content,
                     source_result_id=cache_row_id,
+                    price_basis_dates=_basis_dates(plan_input.get("price_anchors") or {}),
                 )
 
         if dropped:

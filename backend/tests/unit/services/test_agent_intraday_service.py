@@ -62,6 +62,7 @@ def _plan(**overrides: object) -> SimpleNamespace:
         "thesis_id": None,
         "valid_until": None,
         "max_wait_days": None,
+        "price_basis_date": None,
         "raw": None,
     }
     base.update(overrides)
@@ -706,6 +707,82 @@ class TestRunTick:
 
 
 @pytest.mark.unit
+class TestRunTickExDiv:
+    """跨除权比价（计划价位在旧 raw 基准、实时价在新基准）。"""
+
+    async def _run(
+        self,
+        ratio: float | None,
+        *,
+        plan: SimpleNamespace,
+        answers: dict | None = None,
+    ) -> tuple[dict[str, int], list]:
+        session = _session(scalars_result=[plan])
+        with (
+            patch.object(svc.agent_registry, "get_intraday_agents", new=AsyncMock(return_value=[_agent("shadow")])),
+            patch.object(svc, "_effective_plan_dates", AsyncMock(return_value={"short-line": _DATE})),
+            patch.object(svc, "_reconcile_pending_orders", AsyncMock()),
+            patch.object(svc, "adjust_ratio", AsyncMock(return_value=ratio)),
+            patch.object(svc, "ask_decision", AsyncMock(return_value=_response(answers or {}))),
+            patch.object(exe.account_service, "resolve_agent_account", AsyncMock(return_value=SimpleNamespace())),
+            patch.object(exe, "execute_agent_order", AsyncMock()),
+        ):
+            counters = await svc.run_tick(
+                session, trade_date=_DATE, now=_NOW, quotes={"600000": _quote(10.68)}
+            )
+        return counters, _observations(session)
+
+    def _plan(self, **overrides: object) -> SimpleNamespace:
+        base: dict[str, object] = {
+            "id": 1,
+            "buy_zone_low": Decimal("10.60"),
+            "buy_zone_high": Decimal("10.90"),
+            "stop_loss": Decimal("10.70"),
+            "price_basis_date": date(2026, 9, 28),
+        }
+        base.update(overrides)
+        return _plan(**base)
+
+    async def test_unadjusted_ratio_triggers_false_stop_reject(self) -> None:
+        """未折算：现价 10.68 ≤ 存量止损 10.70 → 纪律否决（假止损路径）。"""
+        counters, rows = await self._run(1.0, plan=self._plan())
+        assert counters["evaluated"] == 1
+        assert counters["candidates"] == 0
+        assert rows[0].suppression_reason == dec.SUPPRESS_L0_REJECT
+        assert "跌破止损位" in rows[0].market_snapshot["l0_detail"]
+
+    async def test_adjusted_ratio_avoids_false_reject(self) -> None:
+        """折算后止损 10.27：现价 10.68 不再被否决，买点区间按折算后判定。
+
+        计划买区 11.12~11.40（04-20 基准）→ 折算后 10.67~10.94，现价 10.68 落在区内。
+        """
+        counters, rows = await self._run(
+            0.959928,
+            plan=self._plan(
+                buy_zone_low=Decimal("11.12"), buy_zone_high=Decimal("11.40")
+            ),
+            answers={"1:action": _choice(1, CHOICE_ACTION_EXECUTE, 0.90)},
+        )
+        assert counters["ex_div_adjusted"] == 1
+        assert counters["candidates"] == 1
+        assert rows[0].trigger_reason == dec.REASON_BUY_ZONE
+        assert rows[0].action == dec.ACTION_EXECUTE
+        assert rows[0].market_snapshot["adjust_ratio"] == 0.959928
+        assert rows[0].market_snapshot["price_basis_date"] == "2026-09-28"
+        assert rows[0].market_snapshot["stop_loss"] == pytest.approx(10.70 * 0.959928)
+
+    async def test_unknown_ratio_skips_stop_reject(self) -> None:
+        """折算系数不可知：止损不参与比价（不再因未折算价位否决买入）。"""
+        counters, rows = await self._run(None, plan=self._plan())
+        assert counters["ex_div_ratio_unknown"] == 1
+        assert counters["ex_div_adjusted"] == 0
+        assert rows[0].trigger_reason == dec.REASON_BUY_ZONE
+        assert rows[0].suppression_reason != dec.SUPPRESS_L0_REJECT
+        assert rows[0].market_snapshot["adjust_ratio"] is None
+        assert rows[0].market_snapshot["stop_comparable"] is False
+
+
+@pytest.mark.unit
 class TestRunTailCheck:
     async def test_shadow_tail_stop_observation(self) -> None:
         """尾盘强检跌破止损：shadow 落观测不下单；纯日内计划条件过期置 expired。"""
@@ -723,7 +800,10 @@ class TestRunTailCheck:
                 recorders={},
             )
             order_mock.assert_not_called()
-        assert counters == {"expired": 1, "pending": 0, "checked": 1, "triggered": 1, "executed": 0}
+        assert counters == {
+            "expired": 1, "pending": 0, "checked": 1, "triggered": 1, "executed": 0,
+            "ex_div_adjusted": 0, "ex_div_ratio_unknown": 0,
+        }
         row = _observations(session)[0]
         assert row.plan_id is None
         assert row.l0_verdict == dec.L0_TRIGGERED
@@ -771,7 +851,10 @@ class TestRunTailCheck:
             counters = await svc.run_tail_check(
                 session, trade_date=_DATE, now=_NOW, quotes={}
             )
-        assert counters == {"expired": 0, "pending": 1, "checked": 0, "triggered": 0, "executed": 0}
+        assert counters == {
+            "expired": 0, "pending": 1, "checked": 0, "triggered": 0, "executed": 0,
+            "ex_div_adjusted": 0, "ex_div_ratio_unknown": 0,
+        }
         assert plan.status == "pending"
         assert plan.valid_until == _DATE + timedelta(days=3)
 
@@ -857,7 +940,70 @@ class TestRunTailCheck:
             ),
         ):
             counters = await svc.run_tail_check(session, trade_date=_DATE, now=_NOW, quotes={})
-        assert counters == {"expired": 0, "pending": 0, "checked": 0, "triggered": 0, "executed": 0}
+        assert counters == {
+            "expired": 0, "pending": 0, "checked": 0, "triggered": 0, "executed": 0,
+            "ex_div_adjusted": 0, "ex_div_ratio_unknown": 0,
+        }
+
+    async def test_adjusted_stop_avoids_false_tail_sell(self) -> None:
+        """除权日假止损直卖（不经 L1，最危险）：折算后不触发尾盘强检。"""
+        plan = _plan(id=1, stop_loss=Decimal("10.70"), price_basis_date=date(2026, 9, 28))
+        session = _session(scalars_result=[plan])
+        with (
+            patch.object(svc.agent_registry, "get_intraday_agents", new=AsyncMock(return_value=[_agent("shadow")])),
+            patch.object(exe.account_service, "resolve_agent_account", AsyncMock(return_value=SimpleNamespace())),
+            patch.object(svc, "adjust_ratio", AsyncMock(return_value=0.959928)),
+            patch.object(exe, "execute_agent_order", AsyncMock()) as order_mock,
+        ):
+            counters = await svc.run_tail_check(
+                session, trade_date=_DATE, now=_NOW, quotes={"600000": _quote(10.68)}
+            )
+        order_mock.assert_not_called()
+        assert counters["ex_div_adjusted"] == 1
+        assert counters["checked"] == 1
+        assert counters["triggered"] == 0
+        assert _observations(session) == []
+
+    async def test_real_break_after_adjust_still_triggers(self) -> None:
+        """折算后真实破位仍触发尾盘强检（不漏真止损）。"""
+        plan = _plan(id=1, stop_loss=Decimal("10.70"), price_basis_date=date(2026, 9, 28))
+        session = _session(scalars_result=[plan])
+        with (
+            patch.object(svc.agent_registry, "get_intraday_agents", new=AsyncMock(return_value=[_agent("shadow")])),
+            patch.object(exe.account_service, "resolve_agent_account", AsyncMock(return_value=SimpleNamespace())),
+            patch.object(svc, "adjust_ratio", AsyncMock(return_value=0.959928)),
+        ):
+            counters = await svc.run_tail_check(
+                session, trade_date=_DATE, now=_NOW, quotes={"600000": _quote(10.20)}
+            )
+        assert counters["triggered"] == 1
+        row = _observations(session)[0]
+        assert row.trigger_reason == dec.REASON_STOP_LOSS
+        assert row.market_snapshot["stop_loss"] == pytest.approx(10.70 * 0.959928)
+        assert row.market_snapshot["adjust_ratio"] == 0.959928
+
+    async def test_unknown_ratio_suppresses_tail_stop_with_trace(self) -> None:
+        """折算系数不可知：止损强检跳过并写抑制观测（宁缺毋假，不静默）。"""
+        plan = _plan(id=1, stop_loss=Decimal("10.70"), price_basis_date=date(2026, 9, 28))
+        session = _session(scalars_result=[plan])
+        with (
+            patch.object(svc.agent_registry, "get_intraday_agents", new=AsyncMock(return_value=[_agent("shadow")])),
+            patch.object(exe.account_service, "resolve_agent_account", AsyncMock(return_value=SimpleNamespace())),
+            patch.object(svc, "adjust_ratio", AsyncMock(return_value=None)),
+            patch.object(exe, "execute_agent_order", AsyncMock()) as order_mock,
+        ):
+            counters = await svc.run_tail_check(
+                session, trade_date=_DATE, now=_NOW, quotes={"600000": _quote(9.40)}
+            )
+        order_mock.assert_not_called()
+        assert counters["ex_div_ratio_unknown"] == 1
+        assert counters["checked"] == 0
+        assert counters["triggered"] == 0
+        row = _observations(session)[0]
+        assert row.suppression_reason == dec.SUPPRESS_EX_DIV_RATIO_UNKNOWN
+        assert row.action == dec.ACTION_SUPPRESS
+        assert row.market_snapshot["adjust_ratio"] is None
+        assert row.market_snapshot["window"] == "tail_check"
 
 
 @pytest.mark.unit

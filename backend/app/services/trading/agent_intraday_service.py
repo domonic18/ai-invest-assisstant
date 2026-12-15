@@ -16,6 +16,7 @@ valid_until；超期与意图失效的收口在 ``agent_plan_preopen``（开盘�
 ``model_degraded``，禁止用阈值近似替代判断。
 """
 
+import asyncio
 from contextlib import nullcontext
 from datetime import date, datetime, timedelta
 from datetime import time as dt_time
@@ -44,9 +45,11 @@ from app.services.trading.agent_intraday_decision import (
     L0_NO_ACTION,
     L0_TRIGGERED,
     REASON_STOP_LOSS,
+    SUPPRESS_EX_DIV_RATIO_UNKNOWN,
     SUPPRESS_NO_ACCOUNT,
     SUPPRESS_PLAN_INVALID,
     SUPPRESS_QUOTE_UNAVAILABLE,
+    EffectiveLevels,
     L0Result,
     _answers_payload,
     _choice_answer,
@@ -54,6 +57,7 @@ from app.services.trading.agent_intraday_decision import (
     _questions,
     _state,
     _thresholds_for,
+    effective_levels,
     evaluate_l0,
     evaluate_plan_sanity,
 )
@@ -64,9 +68,81 @@ from app.services.trading.agent_intraday_exec import (
     execute_tail_stop,
 )
 from app.services.trading.agent_run_recorder import AgentRunRecorder
+from app.services.trading.plan_price_adjust import adjust_ratio
 
 #: 行情缺失留痕节流窗口：60s tick 下不节流会每标的每天 ~240 条重复留痕
 QUOTE_UNAVAILABLE_TRACE_INTERVAL_S = 600
+
+
+async def _plan_levels(
+    plan: AgentTradePlan, *, trade_date: date, prev_close: float | None
+) -> EffectiveLevels:
+    """计划行 → 当日可比价位（按基准日折算除权因子）。
+
+    基准日 = ``price_basis_date``（NULL 回退 plan_date）。折算系数不可知
+    时标记 ``stop_comparable=False``：止损类比价一律跳过（宁缺毋假）。
+    """
+    basis_date = plan.price_basis_date or plan.plan_date
+    ratio = await adjust_ratio(
+        plan.stock_code, basis_date, trade_date, prev_close=prev_close
+    )
+    return effective_levels(
+        plan, adjust_ratio=ratio, ratio_known=ratio is not None, basis_date=basis_date
+    )
+
+
+async def _levels_for_plans(
+    plans: list[AgentTradePlan],
+    *,
+    trade_date: date,
+    quotes: dict[str, dict[str, Any]],
+) -> dict[int, EffectiveLevels]:
+    """批量计划 → 当日可比价位（并行折算）。
+
+    逐计划串行取数会让当日首拍按标的数线性变慢（每票两条日 K ≈ 2s），
+    与 60s tick 节奏相冲；并行后并发闸（semaphore 5）统一限流。
+    """
+    prev_closes = {
+        code: (float(q["prev_close"]) if q.get("prev_close") else None)
+        for code, q in quotes.items()
+    }
+    levels_list = await asyncio.gather(
+        *(
+            _plan_levels(
+                plan,
+                trade_date=trade_date,
+                prev_close=prev_closes.get(plan.stock_code),
+            )
+            for plan in plans
+        )
+    )
+    return {plan.id: levels for plan, levels in zip(plans, levels_list)}
+
+
+async def _ratios_for_codes(
+    stop_map: dict[str, tuple[float, date, int]],
+    *,
+    trade_date: date,
+    quotes: dict[str, dict[str, Any]],
+) -> dict[str, float | None]:
+    """批量按代码取折算系数（并行，缺行情的代码不取数）。"""
+    prev_closes = {
+        code: (float(q["prev_close"]) if q.get("prev_close") else None)
+        for code, q in quotes.items()
+    }
+    codes = [code for code in stop_map if code in quotes]
+    values = await asyncio.gather(
+        *(
+            adjust_ratio(
+                code,
+                stop_map[code][1],
+                trade_date,
+                prev_close=prev_closes.get(code),
+            )
+            for code in codes
+        )
+    )
+    return dict(zip(codes, values))
 
 
 async def _trace_quote_unavailable(
@@ -158,6 +234,8 @@ async def run_tick(
         "degraded": 0,
         "invalidated": 0,
         "quote_unavailable": 0,
+        "ex_div_adjusted": 0,
+        "ex_div_ratio_unknown": 0,
     }
     agents = await agent_registry.get_intraday_agents(session)
     plan_dates = await _effective_plan_dates(session, trade_date)
@@ -189,6 +267,16 @@ async def run_tick(
             )
         )
         evaluated: list[tuple[AgentTradePlan, dict[str, Any], L0Result]] = []
+        # 价位折算批量并行（当日首拍要现取两条日 K，串行会按标的数线性变慢）
+        priced_plans = [
+            p
+            for p in plans
+            if quotes.get(p.stock_code)
+            and float(quotes[p.stock_code].get("price") or 0) > 0
+        ]
+        levels_by_plan_id = await _levels_for_plans(
+            priced_plans, trade_date=trade_date, quotes=quotes
+        )
         for plan in plans:
             quote = quotes.get(plan.stock_code)
             price = float(quote["price"]) if quote and quote.get("price") else 0.0
@@ -209,9 +297,17 @@ async def run_tick(
                     throttle_seconds=QUOTE_UNAVAILABLE_TRACE_INTERVAL_S,
                 )
                 continue
+            prev_close = float(quote["prev_close"]) if quote.get("prev_close") else None
+            stock_name = str(quote["name"]) if quote.get("name") else None
+            # 价位折算到当日基准（跨除权：计划价位在旧 raw 基准上，实时价在新基准）
+            levels = levels_by_plan_id[plan.id]
+            if levels.adjust_ratio is None:
+                counters["ex_div_ratio_unknown"] += 1
+            elif levels.ex_div_detected:
+                counters["ex_div_adjusted"] += 1
             # 死单体检（治生成端幻觉价格的执行侧兜底）：结构性脱锚即置 invalid
             # 终态 + 观测留痕，后续 tick 不再进入评判集（status 条件自然排除）
-            sanity_reason = evaluate_plan_sanity(plan, price=price)
+            sanity_reason = evaluate_plan_sanity(plan, price=price, levels=levels)
             if sanity_reason is not None:
                 await session.execute(
                     update(AgentTradePlan)
@@ -239,6 +335,7 @@ async def run_tick(
                             "change_pct": quote.get("change_pct"),
                             "l0_detail": sanity_reason,
                             "window": "plan_sanity",
+                            **levels.as_dict(),
                         },
                         l0_verdict=L0_NO_ACTION,
                         trigger_reason=None,
@@ -254,13 +351,17 @@ async def run_tick(
                     ):
                         pass
                 continue
-            prev_close = float(quote["prev_close"]) if quote.get("prev_close") else None
-            stock_name = str(quote["name"]) if quote.get("name") else None
             evaluated.append(
                 (
                     plan,
                     quote,
-                    evaluate_l0(plan, price=price, prev_close=prev_close, stock_name=stock_name),
+                    evaluate_l0(
+                        plan,
+                        price=price,
+                        prev_close=prev_close,
+                        stock_name=stock_name,
+                        levels=levels,
+                    ),
                 )
             )
 
@@ -285,6 +386,7 @@ async def run_tick(
                         index_snapshot=index_snapshot,
                         minute_bars=minute_bars,
                         candidates=candidates,
+                        levels_by_plan_id=levels_by_plan_id,
                     ),
                     questions=_questions(candidates),
                 )
@@ -345,6 +447,7 @@ async def run_tick(
                         "prev_close": quote.get("prev_close"),
                         "change_pct": quote.get("change_pct"),
                         "l0_detail": l0.detail,
+                        **levels_by_plan_id[plan.id].as_dict(),
                         **extra,
                     },
                     l0_verdict=l0.verdict,
@@ -389,6 +492,8 @@ async def run_tail_check(
         "checked": 0,
         "triggered": 0,
         "executed": 0,
+        "ex_div_adjusted": 0,
+        "ex_div_ratio_unknown": 0,
     }
     agents = await agent_registry.get_intraday_agents(session)
     plan_dates = await _effective_plan_dates(session, trade_date)
@@ -446,12 +551,20 @@ async def run_tail_check(
                 )
             )
         )
-        stop_map: dict[str, float] = {}
+        stop_map: dict[str, tuple[float, date, int]] = {}
         for plan in sorted(plan_rows, key=lambda r: r.id):
-            stop_map[plan.stock_code] = float(plan.stop_loss)
+            stop_map[plan.stock_code] = (
+                float(plan.stop_loss),
+                plan.price_basis_date or plan.plan_date,
+                plan.id,
+            )
 
         is_shadow = agent.intraday_exec_mode != "active"
-        for code, stop_loss in stop_map.items():
+        # 止损位折算系数批量并行（尾盘一次，但标的多时串行会拖长窗口）
+        ratios = await _ratios_for_codes(
+            stop_map, trade_date=trade_date, quotes=quotes
+        )
+        for code, (stop_loss, basis_date, plan_id) in stop_map.items():
             quote = quotes.get(code)
             price = float(quote["price"]) if quote and quote.get("price") else 0.0
             if quote is None or price <= 0:
@@ -473,8 +586,44 @@ async def run_tail_check(
                     throttle_seconds=None,
                 )
                 continue
+            # 止损位折算到当日 raw 基准（跨除权：未折算会假止损直卖，最危险）
+            prev_close = float(quote["prev_close"]) if quote.get("prev_close") else None
+            ratio = ratios.get(code)
+            if ratio is None:
+                # 折算系数不可知 → 止损比价不可信：不触发（宁缺毋假，宁可漏
+                # 一次止损也不误卖），写抑制观测留痕
+                counters["ex_div_ratio_unknown"] += 1
+                session.add(
+                    PaperTradeExecObservation(
+                        tick_time=now,
+                        trade_date=trade_date,
+                        agent_key=agent.agent_key,
+                        plan_id=None,
+                        stock_code=code,
+                        market_snapshot={
+                            "price": price,
+                            "prev_close": prev_close,
+                            "stop_loss": stop_loss,
+                            "adjust_ratio": None,
+                            "price_basis_date": basis_date.isoformat(),
+                            "plan_id": plan_id,
+                            "window": "tail_check",
+                            "l0_detail": "除权折算系数不可知，止损强检跳过（宁缺毋假）",
+                        },
+                        l0_verdict=L0_NO_ACTION,
+                        trigger_reason=None,
+                        decision_answers=None,
+                        action=ACTION_SUPPRESS,
+                        suppression_reason=SUPPRESS_EX_DIV_RATIO_UNKNOWN,
+                        is_shadow=is_shadow,
+                    )
+                )
+                continue
+            adjusted_stop = stop_loss * ratio
             counters["checked"] += 1
-            if price > stop_loss:
+            if ratio != 1.0:
+                counters["ex_div_adjusted"] += 1
+            if price > adjusted_stop:
                 continue
             counters["triggered"] += 1
             step_cm = (
@@ -497,7 +646,9 @@ async def run_tail_check(
                     stock_code=code,
                     market_snapshot={
                         "price": price,
-                        "stop_loss": stop_loss,
+                        "stop_loss": adjusted_stop,
+                        "adjust_ratio": ratio,
+                        "price_basis_date": basis_date.isoformat(),
                         "window": "tail_check",
                         **extra,
                     },

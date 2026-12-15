@@ -64,11 +64,75 @@ SUPPRESS_ORDER_ERROR = "order_error"
 SUPPRESS_POSITION_UNAVAILABLE = "position_unavailable"
 SUPPRESS_PLAN_INVALID = "plan_invalid"
 SUPPRESS_QUOTE_UNAVAILABLE = "quote_unavailable"
+#: 除权折算系数不可知 → 止损类比价不可信，跳过（宁缺毋假：宁可漏止损，不误卖）
+SUPPRESS_EX_DIV_RATIO_UNKNOWN = "ex_div_ratio_unknown"
 
 # 首 tick 死单体检阈值（计划级 sanity，独立于 L0 逐 tick 触发判定）：
 # 现价高于区间上沿 1.3 倍（追高无意义）/ 低于止损 0.8 倍（深度破位）即死单
 SANITY_ZONE_HIGH_FACTOR = 1.3
 SANITY_STOP_FACTOR = 0.8
+
+
+@dataclass(slots=True)
+class EffectiveLevels:
+    """当日可比口径下的计划价位（raw 基准折算后）。
+
+    ``stop_comparable=False`` 表示折算系数不可知：止损类比价不可信
+    （假卖不可逆）→ 止损一律不参与比价；买区/止盈仍按存量价位比
+    （除权只会压低价格 → 只会漏买/漏止盈，不会误触发）。
+    """
+
+    stop_loss: float
+    buy_zone_low: float | None = None
+    buy_zone_high: float | None = None
+    target_price: float | None = None
+    stop_comparable: bool = True
+    adjust_ratio: float | None = None
+    basis_date: str | None = None
+
+    @property
+    def ex_div_detected(self) -> bool:
+        """是否发生了实际折算（系数偏离 1）。"""
+        return self.adjust_ratio is not None and abs(self.adjust_ratio - 1.0) > 1e-9
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "stop_loss": self.stop_loss,
+            "buy_zone_low": self.buy_zone_low,
+            "buy_zone_high": self.buy_zone_high,
+            "target_price": self.target_price,
+            "adjust_ratio": self.adjust_ratio,
+            "price_basis_date": self.basis_date,
+            "stop_comparable": self.stop_comparable,
+        }
+
+
+def effective_levels(
+    plan: AgentTradePlan,
+    *,
+    adjust_ratio: float | None = None,
+    ratio_known: bool = True,
+    basis_date: date | None = None,
+) -> EffectiveLevels:
+    """计划行 → 当日可比价位（按折算系数 k 折算；k 未知时按存量价位）。
+
+    ``adjust_ratio`` 为 None 时按系数 1.0 处理（不折算）；``ratio_known``
+    False 时标记止损比价不可信（止损类比价一律跳过）。
+    """
+    factor = adjust_ratio if adjust_ratio is not None else 1.0
+
+    def _scaled(value: Any) -> float | None:
+        return None if value is None else float(value) * factor
+
+    return EffectiveLevels(
+        stop_loss=float(plan.stop_loss) * factor,
+        buy_zone_low=_scaled(plan.buy_zone_low),
+        buy_zone_high=_scaled(plan.buy_zone_high),
+        target_price=_scaled(plan.target_price),
+        stop_comparable=ratio_known,
+        adjust_ratio=adjust_ratio,
+        basis_date=basis_date.isoformat() if basis_date else None,
+    )
 
 
 @dataclass(slots=True)
@@ -88,19 +152,25 @@ def evaluate_l0(
     price: float,
     prev_close: float | None,
     stock_name: str | None = None,
+    levels: EffectiveLevels | None = None,
 ) -> L0Result:
     """单计划 L0 比价判定：buy 看买点区间，sell 看止盈/止损。
+
+    ``levels`` 为当日可比价位（除权折算后；None → 用计划存量价位）。
+    折算系数不可知时（``levels.stop_comparable=False``）止损一律不参与
+    比价——假卖不可逆，宁可漏一次止损。
 
     涨跌停粗校：触发价触板时按不可成交处理（涨停不追买），以昨收推算
     （``risk_control.limit_prices``，ST ±5 依赖名称识别）；缺昨收跳过该校。
     """
+    lv = levels or effective_levels(plan)
     if plan.plan_type == "buy":
-        if price <= float(plan.stop_loss):
+        if lv.stop_comparable and price <= lv.stop_loss:
             return L0Result(
-                L0_NO_ACTION, reject=True, detail=f"现价 {price} 已跌破止损位 {plan.stop_loss}"
+                L0_NO_ACTION, reject=True, detail=f"现价 {price} 已跌破止损位 {lv.stop_loss}"
             )
-        low = float(plan.buy_zone_low) if plan.buy_zone_low is not None else None
-        high = float(plan.buy_zone_high) if plan.buy_zone_high is not None else None
+        low = lv.buy_zone_low
+        high = lv.buy_zone_high
         if low is None or high is None:
             return L0Result(L0_NO_ACTION, reject=True, detail="计划缺买点区间")
         if low <= price <= high:
@@ -116,10 +186,10 @@ def evaluate_l0(
             return L0Result(L0_NO_ACTION, detail="高于买点区间，不追高")
         return L0Result(L0_NEAR_TRIGGER, detail="低于买点区间，等待回踩")
 
-    target = float(plan.target_price) if plan.target_price is not None else None
+    target = lv.target_price
     if target is not None and price >= target:
         return L0Result(L0_TRIGGERED, REASON_TARGET)
-    if price <= float(plan.stop_loss):
+    if lv.stop_comparable and price <= lv.stop_loss:
         return L0Result(L0_TRIGGERED, REASON_STOP_LOSS)
     return L0Result(L0_NO_ACTION, detail="未触达止盈/止损价")
 
@@ -130,11 +200,14 @@ def plan_sanity_reason(
     buy_zone_high: Decimal | None,
     stop_loss: Decimal,
     price: float,
+    skip_stop_rule: bool = False,
 ) -> str | None:
     """死单体检核心（纯函数）：给定价位形状与现价返回脱锚原因或 None。
 
     供 ``evaluate_plan_sanity``（执行侧整计划体检）与盘中校准（修正后
-    假想计划预检，§11.5）共用。
+    假想计划预检，§11.5）共用。``skip_stop_rule``：折算系数不可知时
+    跳过「深度破位」规则——除权跳空正是该规则的成因，而置 invalid 是
+    不可逆终态（追高规则保留：除权只会压低价格，不会造成追高）。
     """
     if plan_type != "buy":
         return None
@@ -146,24 +219,37 @@ def plan_sanity_reason(
             f"现价 {price} 高于买点区间上沿 {buy_zone_high} 的 {SANITY_ZONE_HIGH_FACTOR:g} 倍，"
             "追高无意义"
         )
-    if price_d < stop_loss * Decimal(str(SANITY_STOP_FACTOR)):
+    if not skip_stop_rule and price_d < stop_loss * Decimal(str(SANITY_STOP_FACTOR)):
         return f"现价 {price} 低于止损 {stop_loss} 的 {SANITY_STOP_FACTOR:g} 倍，深度破位"
     return None
 
 
-def evaluate_plan_sanity(plan: AgentTradePlan, *, price: float) -> str | None:
+def evaluate_plan_sanity(
+    plan: AgentTradePlan, *, price: float, levels: EffectiveLevels | None = None
+) -> str | None:
     """buy 计划结构性脱锚体检：现价与区间/止损严重背离即死单（返回原因）。
 
     独立于 ``evaluate_l0``：L0 判「该不该动」，本体检判「计划还能不能用」——
     治生成端幻觉价格的执行侧兜底（区间整体远高于现价或已深度破位的计划当日
     不再具备执行意义，置 invalid 终态留痕）。sell 计划不检（保护性离场不设
     死单语义，跌破止损触发卖出是它的职责）。
+
+    ``levels`` 为当日可比价位（除权折算后）；折算系数不可知时跳过深度破位
+    规则（除权跳空会造成误判，而 invalid 终态不可逆）。
     """
+    if levels is None:
+        return plan_sanity_reason(
+            plan_type=plan.plan_type,
+            buy_zone_high=plan.buy_zone_high,
+            stop_loss=plan.stop_loss,
+            price=price,
+        )
     return plan_sanity_reason(
         plan_type=plan.plan_type,
-        buy_zone_high=plan.buy_zone_high,
-        stop_loss=plan.stop_loss,
+        buy_zone_high=None if levels.buy_zone_high is None else Decimal(str(levels.buy_zone_high)),
+        stop_loss=Decimal(str(levels.stop_loss)),
         price=price,
+        skip_stop_rule=not levels.stop_comparable,
     )
 
 
@@ -175,6 +261,18 @@ _TRIGGER_LABELS = {
 }
 
 
+def _levels_note(levels: EffectiveLevels) -> str:
+    """折算说明（给判断模型读，避免拿折算前价位与现价错位比较）。"""
+    if not levels.stop_comparable:
+        return "除权折算系数不可知：止损位未参与比价，价位为计划存量值"
+    if levels.ex_div_detected:
+        return (
+            f"计划价位已按除权折算到当日基准（×{levels.adjust_ratio:.4f}，"
+            f"基准日 {levels.basis_date}）"
+        )
+    return "计划价位基准日与当日一致，未做除权折算"
+
+
 def _state(
     *,
     trade_date: date,
@@ -182,12 +280,15 @@ def _state(
     index_snapshot: dict[str, Any] | None,
     candidates: list[tuple[AgentTradePlan, dict[str, Any], L0Result]],
     minute_bars: dict[str, list[list[Any]]] | None = None,
+    levels_by_plan_id: dict[int, EffectiveLevels] | None = None,
 ) -> dict[str, Any]:
     """L1 判断的行情状态上下文（state 自由形状，随调用透传给判断模型）。
 
     state 只放题面需要的字段：``plans`` 逐触发计划给方向/触发原因/触发位
     与现价对比，判断模型不再对着纯行情盲答（§11.3 state 纪律）；
     ``minute_bars`` 附当日分钟线序列（[HH:MM, 收盘, 量]），支撑分时形态题。
+    ``levels_by_plan_id`` 给除权折算后的价位（模型据此判断，避免拿折算前
+    价位与现价错位比较）。
     """
     bars = minute_bars or {}
     plans: dict[str, dict[str, Any]] = {}
@@ -200,6 +301,21 @@ def _state(
                 levels["buy_zone_high"] = float(plan.buy_zone_high)
         elif plan.target_price is not None:
             levels["target_price"] = float(plan.target_price)
+        effective = (levels_by_plan_id or {}).get(plan.id)
+        if effective is not None:
+            levels = {
+                "stop_loss": effective.stop_loss,
+                "adjust_ratio": effective.adjust_ratio,
+                "price_basis_date": effective.basis_date,
+                "note": _levels_note(effective),
+            }
+            if plan.plan_type == "buy":
+                if effective.buy_zone_low is not None:
+                    levels["buy_zone_low"] = effective.buy_zone_low
+                if effective.buy_zone_high is not None:
+                    levels["buy_zone_high"] = effective.buy_zone_high
+            elif effective.target_price is not None:
+                levels["target_price"] = effective.target_price
         plans[str(plan.id)] = {
             "stock_code": plan.stock_code,
             "direction": "买入" if plan.plan_type == "buy" else "卖出",

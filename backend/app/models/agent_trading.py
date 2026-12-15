@@ -105,6 +105,8 @@ class AgentTradePlan(Base):
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="active")
     selection_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     basis: Mapped[str] = mapped_column(Text, nullable=False)
+    #: 计划价位的 raw 基准日（价位所属价格基准；跨除权须按 k 折算到当日）
+    price_basis_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     #: 计划版本号：盘中校准 adjust 生效即自增（tick 无状态重读自然感知，§11.5）
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     triggered_cl_ord_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
