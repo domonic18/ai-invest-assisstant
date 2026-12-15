@@ -10,8 +10,8 @@ import pytest
 from app.services.backtest.scoring import _score_plans
 from app.services.trading.anchor_qfq_fetcher import (
     AnchorQfqUnavailableError,
-    _parse_ifzq_qfq,
     fetch_qfq_daily,
+    parse_ifzq_bars,
 )
 
 
@@ -24,7 +24,7 @@ class TestParseIfzqQfq:
     def test_field_order_open_close_high_low(self) -> None:
         """字段序陷阱：bar[1..4] = open, close, high, low（open 后是 close）。"""
         bars = [["2026-12-11", "7.10", "7.25", "7.30", "7.05", "123400", {}]]
-        rows = _parse_ifzq_qfq(_ifzq_payload(bars), "600000")
+        rows = parse_ifzq_bars(_ifzq_payload(bars), "600000")
         assert len(rows) == 1
         row = rows[0]
         assert row["trade_date"] == date(2026, 12, 11)
@@ -41,12 +41,12 @@ class TestParseIfzqQfq:
             "code": 0,
             "data": {"sh600000": {"day": [["2026-12-11", "7.1", "7.2", "7.3", "7.0", "100"]]}},
         }
-        rows = _parse_ifzq_qfq(payload, "600000")
+        rows = parse_ifzq_bars(payload, "600000")
         assert rows[0]["close"] == 7.2
 
     def test_sz_symbol_lookup(self) -> None:
         bars = [["2026-12-11", "10.0", "10.1", "10.2", "9.9", "200"]]
-        rows = _parse_ifzq_qfq({"code": 0, "data": {"sz000037": {"qfqday": bars}}}, "000037")
+        rows = parse_ifzq_bars({"code": 0, "data": {"sz000037": {"qfqday": bars}}}, "000037")
         assert rows[0]["stock_code"] == "000037"
 
     def test_skips_malformed_bars(self) -> None:
@@ -55,7 +55,7 @@ class TestParseIfzqQfq:
             ["2026-12-11", "7.1", "7.2", "7.3", "7.0", "100"],
             ["2026-12-12", "7.1", "7.2"],  # 不足 6 字段
         ]
-        rows = _parse_ifzq_qfq(_ifzq_payload(bars), "600000")
+        rows = parse_ifzq_bars(_ifzq_payload(bars), "600000")
         assert [r["trade_date"] for r in rows] == [date(2026, 12, 11)]
 
 

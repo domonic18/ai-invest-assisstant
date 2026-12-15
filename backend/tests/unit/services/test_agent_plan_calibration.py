@@ -40,6 +40,7 @@ def _plan(**overrides: object) -> SimpleNamespace:
         "position_pct": Decimal("20.00"),
         "status": "active",
         "version": 1,
+        "price_basis_date": None,
     }
     base.update(overrides)
     return SimpleNamespace(**base)
@@ -429,33 +430,87 @@ class TestRunCalibration:
 
 
 @pytest.mark.unit
+class TestCalibrationPriceBasis:
+    """校准价位统一到校准日基准（跨除权不混两个价格基准）。"""
+
+    async def test_retained_fields_converted_to_today_basis(self) -> None:
+        """未修改的旧字段按 k 折算到校准日基准；新值取 LLM（当日基准）。"""
+        plan = _plan(price_basis_date=_PLAN_SET_DATE)
+        session = _session(scalar_values=[0, _DATE], plans=[plan])
+        items = [_item(action="adjust", new_stop_loss=9.3)]
+        with (
+            patch.object(cal, "redis_lock", _lock()),
+            patch.object(cal, "adjust_ratio", AsyncMock(return_value=0.959928)),
+            patch.object(cal, "_run_llm", AsyncMock(return_value=_content(items))),
+        ):
+            summary = await cal.run_calibration(
+                session, _agent("active"), _DATE, "1020", quotes={"600000": {"price": 9.8}}
+            )
+        assert summary["applied"] == 1
+        assert plan.buy_zone_low == Decimal(str(round(9.80 * 0.959928, 4)))
+        assert plan.buy_zone_high == Decimal(str(round(10.20 * 0.959928, 4)))
+        assert plan.target_price == Decimal(str(round(11.00 * 0.959928, 4)))
+        assert plan.stop_loss == Decimal("9.3")  # LLM 新值按当日基准直取
+        assert plan.price_basis_date == _DATE
+        assert plan.version == 2
+
+    async def test_adjust_rejected_when_ratio_unknown(self) -> None:
+        """折算系数不可知 → 价位校准整条拒绝（不混价格基准）。"""
+        plan = _plan(price_basis_date=_PLAN_SET_DATE)
+        session = _session(scalar_values=[0, _DATE], plans=[plan])
+        items = [_item(action="adjust", new_stop_loss=9.3)]
+        with (
+            patch.object(cal, "redis_lock", _lock()),
+            patch.object(cal, "adjust_ratio", AsyncMock(return_value=None)),
+            patch.object(cal, "_run_llm", AsyncMock(return_value=_content(items))),
+        ):
+            summary = await cal.run_calibration(
+                session, _agent("active"), _DATE, "1020", quotes={"600000": {"price": 9.8}}
+            )
+        assert summary["rejected"] == 1
+        row = session.add.call_args.args[0]
+        assert "除权折算系数不可知" in row.reject_reason
+        assert plan.version == 1
+        assert plan.price_basis_date == _PLAN_SET_DATE
+        assert plan.stop_loss == Decimal("9.50")
+
+    def test_merged_scales_only_retained_fields(self) -> None:
+        plan = _plan()
+        item = _item(action="adjust", new_stop_loss=9.3)
+        merged = cal._merged(plan, item, ratio=0.959928)
+        assert merged["stop_loss"] == Decimal("9.3")
+        assert merged["buy_zone_low"] == Decimal(str(round(9.80 * 0.959928, 4)))
+        assert merged["target_price"] == Decimal(str(round(11.00 * 0.959928, 4)))
+
+
+@pytest.mark.unit
 class TestValidateAdjust:
     def test_sell_target_inversion_rejected(self) -> None:
         plan = _plan(plan_type="sell", buy_zone_low=None, buy_zone_high=None)
         item = _item(action="adjust", new_target_price=9.0)
-        reason = cal._validate_adjust(plan, item, price=10.0)
+        reason = cal._validate_adjust(plan, item, price=10.0, ratio=1.0)
         assert reason is not None
         assert "止盈不高于止损" in reason
 
     def test_buy_zone_inversion_rejected(self) -> None:
         plan = _plan()
         item = _item(action="adjust", new_buy_zone_low=10.5, new_buy_zone_high=10.0)
-        assert "倒挂" in (cal._validate_adjust(plan, item, price=None) or "")
+        assert "倒挂" in (cal._validate_adjust(plan, item, price=None, ratio=1.0) or "")
 
     def test_stop_above_zone_low_rejected(self) -> None:
         plan = _plan()
         item = _item(action="adjust", new_stop_loss=9.9)
-        assert "止损不低于买点区间下沿" in (cal._validate_adjust(plan, item, price=None) or "")
+        assert "止损不低于买点区间下沿" in (cal._validate_adjust(plan, item, price=None, ratio=1.0) or "")
 
     def test_buy_missing_zone_rejected(self) -> None:
         plan = _plan(buy_zone_low=None, buy_zone_high=None)
         item = _item(action="adjust", new_stop_loss=9.0)
-        assert "缺买点区间" in (cal._validate_adjust(plan, item, price=None) or "")
+        assert "缺买点区间" in (cal._validate_adjust(plan, item, price=None, ratio=1.0) or "")
 
     def test_reasonable_adjust_passes_without_price(self) -> None:
         plan = _plan()
         item = _item(action="adjust", new_target_price=10.8)
-        assert cal._validate_adjust(plan, item, price=None) is None
+        assert cal._validate_adjust(plan, item, price=None, ratio=1.0) is None
 
 
 @pytest.mark.unit

@@ -14,10 +14,11 @@
   执行前已存在检查 + (agent, date, window, stock_code) 唯一约束。
 """
 
+import asyncio
 import json
 from datetime import date
 from decimal import Decimal
-from typing import Any
+from typing import Any, TypedDict
 
 import structlog
 from sqlalchemy import func, select
@@ -29,11 +30,13 @@ from app.models.agent_trading import AgentTradePlan, AgentTradePlanAmendment
 from app.models.paper_trade import PaperTradeExecObservation, TradingAgent
 from app.models.stock import StockBasic
 from app.services.trading import agent_intraday_decision
+from app.services.trading.agent_intraday_decision import EffectiveLevels
 from app.services.trading.agent_plan_schemas import (
     PlanCalibrationContent,
     PlanCalibrationItem,
 )
 from app.services.trading.agent_plan_service import plan_skill_id
+from app.services.trading.plan_price_adjust import adjust_ratio
 from app.skills import load_named_skill_prompt
 
 logger = structlog.get_logger(__name__)
@@ -57,6 +60,16 @@ def _f(value: Any) -> float | None:
 def _d(value: float | None) -> Decimal | None:
     """LLM 输出 float → Numeric 列 Decimal。"""
     return Decimal(str(value)) if value is not None else None
+
+
+def _level(
+    levels: EffectiveLevels | None, field: str, fallback: Any
+) -> float | None:
+    """当日基准价位（已按除权折算）；无折算信息时回退计划存量值。"""
+    if levels is None:
+        return _f(fallback)
+    value = getattr(levels, field)
+    return float(value) if value is not None else None
 
 
 async def build_observation_report(
@@ -106,6 +119,42 @@ async def build_observation_report(
             entry["last_price"] = snapshot["price"]
             entry["last_change_pct"] = snapshot.get("change_pct")
     return list(report.values())
+
+
+async def _plan_levels(
+    session: AsyncSession,
+    plans: list[AgentTradePlan],
+    *,
+    trade_date: date,
+    quotes: dict[str, dict[str, Any]],
+) -> dict[int, EffectiveLevels]:
+    """计划行 → 校准日基准的价位（按除权因子折算）。
+
+    折算系数不可知时 ``stop_comparable=False``：价位校准整条拒绝（不混
+    价格基准，宁缺毋假）。
+    """
+    prev_closes = {
+        code: (float(q["prev_close"]) if q.get("prev_close") else None)
+        for code, q in quotes.items()
+    }
+    ratios = await asyncio.gather(
+        *(
+            adjust_ratio(
+                plan.stock_code,
+                plan.price_basis_date or plan.plan_date,
+                trade_date,
+                prev_close=prev_closes.get(plan.stock_code),
+            )
+            for plan in plans
+        )
+    )
+    levels: dict[int, EffectiveLevels] = {}
+    for plan, ratio in zip(plans, ratios):
+        basis_date = plan.price_basis_date or plan.plan_date
+        levels[plan.id] = agent_intraday_decision.effective_levels(
+            plan, adjust_ratio=ratio, ratio_known=ratio is not None, basis_date=basis_date
+        )
+    return levels
 
 
 async def run_calibration(
@@ -203,14 +252,19 @@ async def _run_locked(
         }
 
     report = await build_observation_report(session, agent.agent_key, trade_date)
+    # 价位折算到校准日基准：模型看到的是当日现价与当日基准价位，修正单
+    # 的新值自然是当日基准（否则同一行内混两个基准）
+    plan_levels = await _plan_levels(session, plans, trade_date=trade_date, quotes=quotes)
     meta_out: dict[str, Any] = {}
     content = await _run_llm(
-        session, agent, trade_date, window, plans, report, quotes, meta_out=meta_out
+        session, agent, trade_date, window, plans, report, quotes, meta_out=meta_out,
+        plan_levels=plan_levels,
     )
     summary = await _apply_amendments(
         session, agent, trade_date, window, content, quotes, plans,
         plan_set_date=plan_set_date,
         model_name=meta_out.get("model_name"),
+        plan_levels=plan_levels,
     )
     await session.commit()
     logger.info(
@@ -236,20 +290,23 @@ async def _run_llm(
     quotes: dict[str, dict[str, Any]],
     *,
     meta_out: dict[str, Any],
+    plan_levels: dict[int, EffectiveLevels] | None = None,
 ) -> PlanCalibrationContent:
     """组装校准提示词并执行结构化调用（无缓存，盘中一次性语义）。"""
     config = load_named_skill_prompt(plan_skill_id(agent.agent_key), "calibration_prompt.yaml")
     identity = f"- 你是{agent.name}" + (f"（{agent.tagline}）" if agent.tagline else "")
+    levels_map = plan_levels or {}
     plans_json = [
         {
             "plan_id": p.id,
             "stock_code": p.stock_code,
             "plan_type": p.plan_type,
             "strategy": p.strategy,
-            "buy_zone_low": _f(p.buy_zone_low),
-            "buy_zone_high": _f(p.buy_zone_high),
-            "target_price": _f(p.target_price),
-            "stop_loss": _f(p.stop_loss),
+            # 价位一律给「当日基准」值（跨除权已折算），修正单的新值同基准
+            "buy_zone_low": _level(levels_map.get(p.id), "buy_zone_low", p.buy_zone_low),
+            "buy_zone_high": _level(levels_map.get(p.id), "buy_zone_high", p.buy_zone_high),
+            "target_price": _level(levels_map.get(p.id), "target_price", p.target_price),
+            "stop_loss": _level(levels_map.get(p.id), "stop_loss", p.stop_loss),
             "position_pct": _f(p.position_pct),
             "version": p.version,
         }
@@ -283,28 +340,57 @@ async def _run_llm(
     )
 
 
-def _merged(plan: AgentTradePlan, item: PlanCalibrationItem) -> dict[str, Any]:
-    """adjust 生效后的价位形状：新值非 None 取新值，否则回落原计划值。"""
+class _MergedLevels(TypedDict):
+    """adjust 生效后的价位形状（统一到校准日基准）。
+
+    ``stop_loss`` 恒有值（计划行非空 + LLM 新值非空才落此表）；买区/止盈可空。
+    """
+
+    buy_zone_low: Decimal | None
+    buy_zone_high: Decimal | None
+    target_price: Decimal | None
+    stop_loss: Decimal
+
+
+def _merged(
+    plan: AgentTradePlan, item: PlanCalibrationItem, *, ratio: float
+) -> _MergedLevels:
+    """adjust 生效后的价位形状（统一到校准日基准）。
+
+    LLM 给出的新值按当日基准（模型看到的是当日现价与折算后的价位）；未修改
+    的旧字段按折算系数 k 折算到当日基准——否则同一行内混两个基准，盘中比价
+    会错位。
+    """
+
+    def _old(value: Decimal | None) -> Decimal | None:
+        return None if value is None else Decimal(str(round(float(value) * ratio, 4)))
+
+    stop = (
+        Decimal(str(item.new_stop_loss))
+        if item.new_stop_loss is not None
+        else Decimal(str(round(float(plan.stop_loss) * ratio, 4)))
+    )
     return {
         "buy_zone_low": _d(item.new_buy_zone_low)
         if item.new_buy_zone_low is not None
-        else plan.buy_zone_low,
+        else _old(plan.buy_zone_low),
         "buy_zone_high": _d(item.new_buy_zone_high)
         if item.new_buy_zone_high is not None
-        else plan.buy_zone_high,
+        else _old(plan.buy_zone_high),
         "target_price": _d(item.new_target_price)
         if item.new_target_price is not None
-        else plan.target_price,
-        "stop_loss": _d(item.new_stop_loss)
-        if item.new_stop_loss is not None
-        else plan.stop_loss,
+        else _old(plan.target_price),
+        "stop_loss": stop,
     }
 
 
 def _validate_adjust(
-    plan: AgentTradePlan, item: PlanCalibrationItem, price: float | None
+    plan: AgentTradePlan, item: PlanCalibrationItem, price: float | None, ratio: float
 ) -> str | None:
-    """adjust 硬校验：至少一项新值 + 区间自洽 + 修正后过死单体检。"""
+    """adjust 硬校验：至少一项新值 + 区间自洽 + 修正后过死单体检。
+
+    价位统一到校准日基准（ratio 折算）后再体检——除权跳空不是脱锚。
+    """
     carries_new = any(
         v is not None
         for v in (
@@ -316,7 +402,7 @@ def _validate_adjust(
     )
     if not carries_new:
         return "adjust 未携带任何新价位"
-    merged = _merged(plan, item)
+    merged = _merged(plan, item, ratio=ratio)
     if plan.plan_type == "sell":
         target = merged["target_price"]
         stop = merged["stop_loss"]
@@ -429,6 +515,7 @@ async def _apply_amendments(
     *,
     plan_set_date: date,
     model_name: str | None,
+    plan_levels: dict[int, EffectiveLevels] | None = None,
 ) -> dict[str, Any]:
     """逐条硬校验 + 按 calibration_mode 生效；全量留痕（含被拒修正单）。
 
@@ -457,11 +544,14 @@ async def _apply_amendments(
         "new_plan_ids": [],
     }
     seen_codes: set[str] = set()
+    levels_map = plan_levels or {}
     for item in content.amendments:
         counters[item.action] += 1
         plan = plans_by_code.get(item.stock_code)
         quote = quotes.get(item.stock_code) or {}
         price = float(quote["price"]) if quote.get("price") else None
+        levels = levels_map.get(plan.id) if plan is not None else None
+        ratio = (levels.adjust_ratio if levels is not None else None) or 1.0
 
         reject: str | None = None
         if item.stock_code in seen_codes:
@@ -471,7 +561,11 @@ async def _apply_amendments(
         elif plan is None:
             reject = "未找到生效计划"
         elif item.action == "adjust":
-            reject = _validate_adjust(plan, item, price)
+            if levels is None or not levels.stop_comparable:
+                # 折算系数不可知 → 改价会让同一行混两个价格基准，整条拒绝
+                reject = "除权折算系数不可知，价位校准暂不生效（不混价格基准）"
+            else:
+                reject = _validate_adjust(plan, item, price, ratio)
         # maintain / cancel 无需价位校验
         seen_codes.add(item.stock_code)
 
@@ -499,16 +593,15 @@ async def _apply_amendments(
 
         new_plan_id: int | None = None
         if item.action == "adjust" and plan is not None:
-            if item.new_buy_zone_low is not None:
-                plan.buy_zone_low = _d(item.new_buy_zone_low)
-            if item.new_buy_zone_high is not None:
-                plan.buy_zone_high = _d(item.new_buy_zone_high)
-            if item.new_target_price is not None:
-                plan.target_price = Decimal(str(item.new_target_price))
-            if item.new_stop_loss is not None:
-                plan.stop_loss = Decimal(str(item.new_stop_loss))
+            # 价位统一落到校准日基准：LLM 新值（当日基准）+ 未改旧字段（×k）
+            merged = _merged(plan, item, ratio=ratio)
+            plan.buy_zone_low = merged["buy_zone_low"]
+            plan.buy_zone_high = merged["buy_zone_high"]
+            plan.target_price = merged["target_price"]
+            plan.stop_loss = merged["stop_loss"]
             if item.new_position_pct is not None:
                 plan.position_pct = Decimal(str(item.new_position_pct))
+            plan.price_basis_date = trade_date
             plan.version = (plan.version or 1) + 1
         elif item.action == "cancel" and plan is not None:
             plan.status = "cancelled"
@@ -526,6 +619,7 @@ async def _apply_amendments(
                 position_pct=_d(item.new_position_pct) or Decimal("0"),
                 status="active",
                 basis=f"盘中{WINDOW_LABELS[window]}新增：{item.reason}",
+                price_basis_date=trade_date,
             )
             session.add(new_plan)
             await session.flush()
