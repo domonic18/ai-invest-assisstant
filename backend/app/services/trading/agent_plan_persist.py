@@ -173,8 +173,12 @@ async def persist_plan(
     trade_date: date,
     content: AgentDailyPlanContent,
     source_result_id: int,
+    price_basis_dates: dict[str, date] | None = None,
 ) -> dict[str, Any]:
     """upsert 选股/计划两表 + thesis 链路落库 + agent 分组同步（人工移出不覆盖）。
+
+    ``price_basis_dates`` 给每只标的的价位 raw 基准日（来自价格锚点的
+    ``last_bar_date``；缺省回退 trade_date）——盘中跨除权比价据此折算。
 
     Returns:
         演化链路计数（theses_created/theses_invalidated/plans_superseded），
@@ -286,6 +290,11 @@ async def persist_plan(
         plan_row.stop_loss = Decimal(str(plan_item.stop_loss))
         plan_row.position_pct = Decimal(str(plan_item.position_pct))
         plan_row.basis = plan_item.basis
+        # 价位的 raw 基准日：锚点末柱日（live=plan_date，回放=前一交易日），
+        # 无锚点则回退 plan_date——盘中据此按除权因子折算价位
+        plan_row.price_basis_date = (price_basis_dates or {}).get(
+            plan_item.stock_code
+        ) or trade_date
         plan_row.raw = content.model_dump(mode="json")
         # thesis 链路（方案 #11 §6.2）：引用解析 + 等待窗口换算；thesis_ref 与
         # max_wait_days 均为 null = 纯日内计划（兼容红线，行为与历史一致）

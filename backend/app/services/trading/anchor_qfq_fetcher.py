@@ -48,12 +48,13 @@ def _parse_bar_date(value: Any) -> date | None:
     return None
 
 
-def _parse_ifzq_qfq(payload: dict[str, Any], code: str) -> list[dict[str, Any]]:
-    """ifzq fqkline 响应 → 升序 dict 行。
+def parse_ifzq_bars(payload: dict[str, Any], code: str) -> list[dict[str, Any]]:
+    """ifzq 响应 → 升序 dict 行。
 
     bar 字段序是陷阱：``[date, open, close, high, low, volume, ...]``——
     open 后是 close（与 OHLC 直觉相反，2026-12-13 实测确认）。
-    数据节点正常为 ``qfqday``，区间无除权事件时可能回退为 ``day``。
+    数据节点正常为 ``qfqday``，区间无除权事件时可能回退为 ``day``；
+    不复权源（kline/kline）的节点只有 ``day``，同一解析口径通用。
     """
     node = (payload.get("data") or {}).get(cn_symbol(code)) or {}
     bars = node.get("qfqday") or node.get("day") or []
@@ -93,7 +94,7 @@ async def _fetch_ifzq_qfq(code: str) -> list[dict[str, Any]]:
         timeout=_IFZQ_TIMEOUT_SECONDS + 2,
     )
     response.raise_for_status()
-    return _parse_ifzq_qfq(response.json(), code)
+    return parse_ifzq_bars(response.json(), code)
 
 
 def _fetch_sina_qfq_sync(code: str) -> list[dict[str, Any]]:
