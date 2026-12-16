@@ -19,7 +19,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 import structlog
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -59,11 +59,29 @@ class PredictionItem(BaseModel):
 
 
 class MarketInsightItem(BaseModel):
-    """一条市场洞察候选（待转正）。"""
+    """一条市场洞察候选（待转正）。
+
+    ``supporting_predictions`` 是本规律所依据的当日预测在同一次响应
+    ``predictions`` 数组中的下标（从 0 起）——固化轮据此判断候选是否有
+    外部证据支撑（引用预测全部被规则引擎结算为 hit 才自动转正）。留空
+    表示无直接证据，候选只能人工转正。
+    """
 
     title: str = Field(description="规律标题，≤48 字")
     body: str = Field(description="规律描述：适用条件 + 反例信号")
     mem_type: str = "method"
+    supporting_predictions: list[int] = Field(
+        default_factory=list,
+        description="支撑本规律的预测在 predictions 数组中的下标（从 0 起）；无直接证据留空",
+    )
+
+    @field_validator("supporting_predictions", mode="before")
+    @classmethod
+    def _drop_non_int(cls, value: Any) -> list[int]:
+        """脏元素直接丢弃而非抛错：结构化输出失败会连带丢掉当日全部预测与洞察。"""
+        if not isinstance(value, list):
+            return []
+        return [v for v in value if isinstance(v, int) and not isinstance(v, bool)]
 
 
 class ReviewEvolutionExtraction(BaseModel):
@@ -123,9 +141,40 @@ def _build_prompt(contents: dict[str, str]) -> str:
         "1. 提炼复盘中可复用的规律性结论（如「政策驱动放量反弹次日大概率分化」），"
         "不重复当日快照叙事；\n"
         "2. title ≤ 48 字；body 说清规律 + 适用条件 + 反例信号；\n"
-        "3. 只陈述当日事实、无可沉淀规律时输出空数组。\n\n"
+        "3. 只陈述当日事实、无可沉淀规律时输出空数组；\n"
+        "4. 若该规律有当日登记的预测作为直接证据，在 supporting_predictions 填写这些"
+        "预测在 predictions 数组中的序号（从 0 起）；无直接证据则留空数组——留空的"
+        "候选不具备自动转正资格，只能人工转正；\n"
+        "5. 只引用带 criteria 的可结算预测（引用不可结算的预测会永久阻塞该候选转正）。\n\n"
         f"## 复盘文本（{len(contents)} 个分区）\n{sections}"
     )
+
+
+async def _ledger_ids_by_hash(
+    session: AsyncSession, trade_date: date, hashes: list[str]
+) -> dict[str, int]:
+    """按 (trade_date, input_hash) 回查台账行 id（do_nothing 插入拿不到冲突行 id）。"""
+    stmt = select(AgentPredictionLedger.id, AgentPredictionLedger.input_hash).where(
+        AgentPredictionLedger.trade_date == trade_date,
+        AgentPredictionLedger.input_hash.in_(hashes),
+    )
+    return {
+        input_hash: row_id for row_id, input_hash in (await session.execute(stmt)).all()
+    }
+
+
+def _resolve_prediction_ids(
+    indices: list[int], rows: list[dict[str, Any]], hash_to_id: dict[str, int]
+) -> list[int]:
+    """洞察引用的预测下标 → 台账行 id；越界、负下标、查不到的一律丢弃（保序去重）。"""
+    resolved: list[int] = []
+    for idx in indices:
+        if idx < 0 or idx >= len(rows):
+            continue
+        row_id = hash_to_id.get(rows[idx]["input_hash"])
+        if row_id is not None and row_id not in resolved:
+            resolved.append(row_id)
+    return resolved
 
 
 async def register_predictions(
@@ -135,7 +184,11 @@ async def register_predictions(
     contents: dict[str, str],
     review_ref: int | None = None,
 ) -> dict[str, int]:
-    """登记 T 日预测 + 沉淀市场洞察候选（一次 LLM 调用，独立提交）。"""
+    """登记 T 日预测 + 沉淀市场洞察候选（一次 LLM 调用，独立提交）。
+
+    洞察候选的 ``supporting_predictions`` 下标在此解析为台账行 id，随候选一起
+    写入 ``evidence_ref.prediction_ids``，供固化轮做「预测证据转正」判定。
+    """
     from app.agent.runtime.structured import run_structured
 
     prompt = _build_prompt(contents)
@@ -184,9 +237,21 @@ async def register_predictions(
     if extraction.insights:
         from app.services.trading.agent_memory_service import sediment_market_insights
 
+        hash_to_id: dict[str, int] = {}
+        if rows and any(i.supporting_predictions for i in extraction.insights):
+            hash_to_id = await _ledger_ids_by_hash(
+                session, trade_date, [r["input_hash"] for r in rows]
+            )
+        payloads: list[dict[str, Any]] = []
+        for insight in extraction.insights:
+            payload = insight.model_dump()
+            payload["prediction_ids"] = _resolve_prediction_ids(
+                insight.supporting_predictions, rows, hash_to_id
+            )
+            payloads.append(payload)
         insight_count = await sediment_market_insights(
             session,
-            insights=[i.model_dump() for i in extraction.insights],
+            insights=payloads,
             source_result_id=review_ref,
         )
 
