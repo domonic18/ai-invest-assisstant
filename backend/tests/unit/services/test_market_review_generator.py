@@ -326,3 +326,73 @@ class TestGenerateReadiness:
         assert response.model == "openai/gpt-4o"
         persist_mock.assert_awaited_once()
         assert persist_mock.await_args.args[5] == 1234
+
+
+@pytest.mark.unit
+class TestEvolutionLoopReviewRef:
+    """复盘行 id 必须串进进化内环（预测台账与洞察候选的溯源锚点）。"""
+
+    @pytest.mark.asyncio
+    async def test_persist_result_path_threads_review_ref(self) -> None:
+        loop = AsyncMock(return_value={})
+        with (
+            patch.object(
+                market_review_generator, "load_prompt_config", lambda: _config()
+            ),
+            patch.object(
+                market_review_generator, "_persist", AsyncMock(return_value=42)
+            ),
+            patch("app.services.trading.prediction_ledger.run_daily_loop", loop),
+        ):
+            await market_review_generator.persist_market_review_result(
+                AsyncMock(),
+                trade_date=_TRADE_DATE,
+                contents=dict(_CONTENTS),
+                model="openai/gpt-4o",
+            )
+        assert loop.await_args.kwargs["review_ref"] == 42
+
+    @pytest.mark.asyncio
+    async def test_generate_path_threads_review_ref(self) -> None:
+        overview = SimpleNamespace(
+            top_inflow=[SimpleNamespace(sector_name="半导体")],
+            top_outflow=[],
+            leading=[],
+        )
+        loop = AsyncMock(return_value={})
+        with (
+            patch(
+                "app.services.market.market_stats_service.get_market_stats",
+                AsyncMock(return_value=SimpleNamespace(trade_date=_TRADE_DATE)),
+            ),
+            patch(
+                "app.services.market.trade_calendar_service.is_trading_day",
+                AsyncMock(return_value=True),
+            ),
+            patch.object(
+                market_review_generator, "load_prompt_config", lambda: _config()
+            ),
+            patch(
+                "app.services.market.sector_service.get_sector_overview",
+                AsyncMock(return_value=overview),
+            ),
+            patch(
+                "app.services.market.index_quotation_service.get_index_quotes",
+                AsyncMock(
+                    return_value=[SimpleNamespace(code=code) for code in INDEX_CODES]
+                ),
+            ),
+            _patch_redis_lock(),
+            patch.object(
+                market_review_generator, "_persist", AsyncMock(return_value=77)
+            ),
+            patch(
+                "app.agent.skills.market_review_agent.run_skill",
+                AsyncMock(return_value=(dict(_CONTENTS), "openai/gpt-4o", 1234)),
+            ),
+            patch("app.services.trading.prediction_ledger.run_daily_loop", loop),
+        ):
+            await market_review_generator.generate_market_review(
+                AsyncMock(), _TRADE_DATE, regenerate=True
+            )
+        assert loop.await_args.kwargs["review_ref"] == 77

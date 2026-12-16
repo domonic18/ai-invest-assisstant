@@ -129,12 +129,13 @@ async def _persist(
     contents: dict[str, str],
     trade_date: date,
     latency_ms: int,
-) -> None:
+) -> int:
+    """落库复盘并返回 ai_analysis_result 行 id（进化内环的溯源锚点）。"""
     structured: dict[str, Any] = {
         "trade_date": trade_date.isoformat(),
         "sections": contents,
     }
-    await ai_analysis_repository.insert_result(
+    review_id = await ai_analysis_repository.insert_result(
         session,
         skill_id=SKILL_ID,
         input_hash=input_hash_str,
@@ -144,6 +145,7 @@ async def _persist(
         latency_ms=latency_ms,
     )
     await session.commit()
+    return review_id
 
 
 async def list_review_trade_dates(session: AsyncSession) -> list[date]:
@@ -154,16 +156,25 @@ async def list_review_trade_dates(session: AsyncSession) -> list[date]:
 
 
 async def _run_evolution_loop(
-    session: AsyncSession, trade_date: date, contents: dict[str, str]
+    session: AsyncSession,
+    trade_date: date,
+    contents: dict[str, str],
+    *,
+    review_ref: int | None = None,
 ) -> None:
     """复盘落库后的进化内环：预测回溯结算 + 当日预测登记 + 洞察候选沉淀。
+
+    ``review_ref`` 为本次复盘的 ai_analysis_result 行 id，写入预测台账与洞察
+    候选的溯源字段（固化轮据此判断候选是否有外部证据支撑）。
 
     fail-soft：内环任何失败只告警，绝不影响复盘主链路（方案 §13）。
     """
     from app.services.trading.prediction_ledger import run_daily_loop
 
     try:
-        result = await run_daily_loop(session, trade_date=trade_date, contents=contents)
+        result = await run_daily_loop(
+            session, trade_date=trade_date, contents=contents, review_ref=review_ref
+        )
         logger.info(
             "market_review_evolution_loop_done",
             trade_date=trade_date.isoformat(),
@@ -206,7 +217,7 @@ async def persist_market_review_result(
         )
 
     filtered = {s.key: contents[s.key] for s in sections}
-    await _persist(
+    review_id = await _persist(
         session,
         _hash_for(trade_date, sections),
         model,
@@ -214,7 +225,7 @@ async def persist_market_review_result(
         trade_date,
         latency_ms,
     )
-    await _run_evolution_loop(session, trade_date, contents)
+    await _run_evolution_loop(session, trade_date, contents, review_ref=review_id)
     return build_response(
         trade_date=trade_date,
         contents=filtered,
@@ -311,11 +322,11 @@ async def generate_market_review(
             prompt_config=prompt_config,
         )
 
-        await _persist(
+        review_id = await _persist(
             session, current_hash, model_name, contents, resolved_date, latency_ms
         )
 
-        await _run_evolution_loop(session, resolved_date, contents)
+        await _run_evolution_loop(session, resolved_date, contents, review_ref=review_id)
 
         return build_response(
             trade_date=resolved_date,

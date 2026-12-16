@@ -110,6 +110,25 @@ async def sediment_experiences(
     return int(getattr(result, "rowcount", 0) or 0)
 
 
+def _insight_evidence_ref(
+    source_result_id: int | None, prediction_ids: Any
+) -> dict[str, Any]:
+    """洞察候选的溯源引用；无有效预测 id 时不写 ``prediction_ids`` 键。
+
+    不写空数组是刻意的：冲突更新走 JSONB 浅合并，写空数组会把此前的证据
+    抹掉（候选将永久失去自动转正资格）。
+    """
+    ref: dict[str, Any] = {"review_ref": source_result_id}
+    ids = (
+        [v for v in prediction_ids if isinstance(v, int) and not isinstance(v, bool)]
+        if isinstance(prediction_ids, list)
+        else []
+    )
+    if ids:
+        ref["prediction_ids"] = ids
+    return ref
+
+
 async def sediment_market_insights(
     session: AsyncSession,
     *,
@@ -123,6 +142,11 @@ async def sediment_market_insights(
     差异：domain='market_insight'、status='candidate'（待转正，19:15/周五
     整理评估，不参与每日计划注入——防自我强化偏见闭环）。不 commit，
     由调用方与登记流程同一事务提交。
+
+    ``insights`` 元素可带 ``prediction_ids``（支撑该规律的预测台账行 id）：
+    写入 ``evidence_ref`` 供固化轮做「预测证据转正」判定；为空则不写该键，
+    冲突更新时保留此前的证据（JSONB 浅合并）。已转正（active）的行不再被
+    后续同标题沉淀覆盖。
 
     Args:
         insights: ``{"title": str, "body": str, "mem_type": str}`` 字典列表。
@@ -140,7 +164,9 @@ async def sediment_market_insights(
             "source": "auto",
             "status": "candidate",
             "domain": "market_insight",
-            "evidence_ref": {"review_ref": source_result_id},
+            "evidence_ref": _insight_evidence_ref(
+                source_result_id, item.get("prediction_ids")
+            ),
             "source_result_id": source_result_id,
         }
         for item in insights
@@ -149,16 +175,22 @@ async def sediment_market_insights(
     if not rows:
         return 0
     insert_stmt = pg_insert(AgentMemory).values(rows)
+    empty_jsonb = func.jsonb_build_object()
     stmt = insert_stmt.on_conflict_do_update(
         index_elements=[AgentMemory.agent_key, AgentMemory.title],
         index_where=AgentMemory.source == "auto",
         set_={
             "body": insert_stmt.excluded.body,
             "mem_type": insert_stmt.excluded.mem_type,
-            "evidence_ref": insert_stmt.excluded.evidence_ref,
+            # 浅合并：刷新 review_ref / prediction_ids，保留 promoted_* 等标记键
+            "evidence_ref": func.coalesce(AgentMemory.evidence_ref, empty_jsonb).op("||")(
+                func.coalesce(insert_stmt.excluded.evidence_ref, empty_jsonb)
+            ),
             "source_result_id": insert_stmt.excluded.source_result_id,
             "updated_at": func.now(),
         },
+        # 已转正的洞察冻结：后续同标题沉淀不再改写正文与证据
+        where=AgentMemory.status != "active",
     )
     result = await session.execute(stmt)
     return int(getattr(result, "rowcount", 0) or 0)
