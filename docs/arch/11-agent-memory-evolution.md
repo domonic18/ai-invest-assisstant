@@ -142,6 +142,15 @@
 结论 → 强化同一判断 → 命中率失真）——预测台账的外部结算（规则引擎判 hit/miss）是对冲该风险的
 独立证据源。
 
+实现补记（2026-12-16）：转正机制落地为**「预测证据门」**（`memory_consolidation.promote_evidenced_candidates`，
+排在过期归档之前执行）。候选在沉淀时显式引用支撑它的当日预测
+（`MarketInsightItem.supporting_predictions` 下标 → 台账行 id，写入
+`evidence_ref.prediction_ids`）；固化轮仅当引用的**每一条**台账行都被规则引擎结算为
+`status='settled' AND verdict='hit'` 时才置 `active`（并补 `promoted_at` /
+`promoted_by='prediction_evidence'` 标记键，不新增列）。任一条为 miss / partial / open /
+unverifiable 或 id 查不到即不转正；未引用预测的候选只能人工转正。转正后的洞察被
+`where status != 'active'` 冻结，不再被后续同标题沉淀改写。
+
 ## 6. 决策层设计：意图挂载的计划生命周期
 
 ### 6.1 三层结构

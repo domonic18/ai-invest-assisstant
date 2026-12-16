@@ -93,6 +93,11 @@ class TestRunConsolidation:
         with (
             patch.object(
                 memory_consolidation,
+                "promote_evidenced_candidates",
+                AsyncMock(return_value=0),
+            ),
+            patch.object(
+                memory_consolidation,
                 "expire_stale_candidates",
                 AsyncMock(side_effect=RuntimeError("库断连")),
             ),
@@ -210,3 +215,192 @@ class TestCheckPostCloseChain:
                 session, _ON_DATE, now=_NOW_AT_GUARD
             )
         assert {m["item"] for m in missing} == {"每日计划"}
+
+
+def _evidenced_candidate(row_id: int, evidence_ref) -> SimpleNamespace:
+    return SimpleNamespace(
+        id=row_id,
+        title=f"候选 {row_id}",
+        source="auto",
+        status="candidate",
+        archived_reason=None,
+        updated_at=datetime.now(timezone.utc),
+        evidence_ref=evidence_ref,
+    )
+
+
+def _promotion_session(candidates, ledger_rows) -> AsyncMock:
+    """转正链路会话替身：第 1 次 execute = 候选，第 2 次 = 台账行。"""
+    session = AsyncMock()
+    first = MagicMock()
+    first.scalars.return_value.all.return_value = candidates
+    second = MagicMock()
+    second.all.return_value = ledger_rows
+    session.execute = AsyncMock(side_effect=[first, second])
+    return session
+
+
+@pytest.mark.unit
+class TestPromoteEvidencedCandidates:
+    @pytest.mark.asyncio
+    async def test_all_hit_promotes_with_marker(self) -> None:
+        original = {"review_ref": 7, "prediction_ids": [5, 6]}
+        row = _evidenced_candidate(1, original)
+        session = _promotion_session(
+            [row], [(5, "settled", "hit"), (6, "settled", "hit")]
+        )
+
+        promoted = await memory_consolidation.promote_evidenced_candidates(session)
+
+        assert promoted == 1
+        assert row.status == "active"
+        assert row.evidence_ref["promoted_by"] == "prediction_evidence"
+        assert row.evidence_ref["promoted_at"]
+        assert row.evidence_ref["prediction_ids"] == [5, 6]
+        assert original == {"review_ref": 7, "prediction_ids": [5, 6]}  # 未原地 mutate
+        session.commit.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            ("settled", "miss"),
+            ("settled", "partial"),
+            ("open", None),
+            ("unverifiable", None),
+        ],
+    )
+    async def test_non_hit_blocks_promotion(self, bad) -> None:
+        row = _evidenced_candidate(1, {"review_ref": 7, "prediction_ids": [5, 6]})
+        session = _promotion_session([row], [(5, "settled", "hit"), (6, *bad)])
+
+        assert await memory_consolidation.promote_evidenced_candidates(session) == 0
+        assert row.status == "candidate"
+        session.commit.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_dangling_id_blocks_promotion(self) -> None:
+        row = _evidenced_candidate(1, {"review_ref": 7, "prediction_ids": [5, 99]})
+        session = _promotion_session([row], [(5, "settled", "hit")])
+
+        assert await memory_consolidation.promote_evidenced_candidates(session) == 0
+        assert row.status == "candidate"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "evidence",
+        [
+            None,
+            {},
+            {"review_ref": 7},
+            {"prediction_ids": []},
+            {"prediction_ids": "5"},
+            {"prediction_ids": [None, "x"]},
+        ],
+    )
+    async def test_no_valid_citation_skips_ledger_lookup(self, evidence) -> None:
+        row = _evidenced_candidate(1, evidence)
+        session = _promotion_session([row], [])
+
+        assert await memory_consolidation.promote_evidenced_candidates(session) == 0
+        assert row.status == "candidate"
+        assert session.execute.await_count == 1
+        session.commit.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_no_candidates_returns_zero(self) -> None:
+        session = _promotion_session([], [])
+        assert await memory_consolidation.promote_evidenced_candidates(session) == 0
+        assert session.execute.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_only_eligible_candidate_promoted(self) -> None:
+        good = _evidenced_candidate(1, {"prediction_ids": [5]})
+        bad = _evidenced_candidate(2, {"prediction_ids": [6]})
+        plain = _evidenced_candidate(3, {"review_ref": 7})
+        session = _promotion_session(
+            [good, bad, plain], [(5, "settled", "hit"), (6, "settled", "miss")]
+        )
+
+        assert await memory_consolidation.promote_evidenced_candidates(session) == 1
+        assert good.status == "active"
+        assert bad.status == "candidate"
+        assert plain.status == "candidate"
+
+
+@pytest.mark.unit
+class TestRunConsolidationPromotion:
+    @staticmethod
+    def _step(name: str, value: int, order: list[str]):
+        async def _run(session):
+            order.append(name)
+            return value
+
+        return _run
+
+    @pytest.mark.asyncio
+    async def test_promotion_precedes_expiry(self) -> None:
+        order: list[str] = []
+        with (
+            patch.object(
+                memory_consolidation,
+                "promote_evidenced_candidates",
+                self._step("promoted", 2, order),
+            ),
+            patch.object(
+                memory_consolidation,
+                "expire_stale_candidates",
+                self._step("expired", 1, order),
+            ),
+            patch.object(
+                memory_consolidation,
+                "merge_duplicate_candidates",
+                self._step("merged", 0, order),
+            ),
+            patch.object(
+                memory_consolidation, "purge_snapshots", self._step("purged", 5, order)
+            ),
+            patch.object(
+                memory_consolidation,
+                "check_post_close_chain",
+                AsyncMock(return_value=[]),
+            ),
+        ):
+            summary = await run_consolidation(AsyncMock(), trade_date=_ON_DATE)
+
+        assert order == ["promoted", "expired", "merged", "purged"]
+        assert summary["promoted"] == 2
+        assert summary["chain_missing"] == []
+
+    @pytest.mark.asyncio
+    async def test_promotion_failure_does_not_block_other_steps(self) -> None:
+        with (
+            patch.object(
+                memory_consolidation,
+                "promote_evidenced_candidates",
+                AsyncMock(side_effect=RuntimeError("台账表缺失")),
+            ),
+            patch.object(
+                memory_consolidation,
+                "expire_stale_candidates",
+                AsyncMock(return_value=1),
+            ),
+            patch.object(
+                memory_consolidation,
+                "merge_duplicate_candidates",
+                AsyncMock(return_value=0),
+            ),
+            patch.object(
+                memory_consolidation, "purge_snapshots", AsyncMock(return_value=0)
+            ),
+            patch.object(
+                memory_consolidation,
+                "check_post_close_chain",
+                AsyncMock(return_value=[]),
+            ),
+        ):
+            summary = await run_consolidation(AsyncMock(), trade_date=_ON_DATE)
+
+        assert summary["promoted"] is None
+        assert "RuntimeError: 台账表缺失" in summary["promoted_error"]
+        assert summary["expired"] == 1

@@ -8,6 +8,7 @@ import pytest
 
 from app.services.trading import prediction_ledger
 from app.services.trading.prediction_ledger import (
+    MarketInsightItem,
     PredictionCriteria,
     PredictionItem,
     ReviewEvolutionExtraction,
@@ -309,3 +310,140 @@ class TestHitRateByCategory:
             "volume": {"hit": 2, "miss": 1, "partial": 0},
             "breadth": {"hit": 0, "miss": 0, "partial": 1},
         }
+
+
+def _link_session(ledger_rows: list[tuple[int, str]]) -> AsyncMock:
+    """登记链路会话替身：第 1 次 execute = 插入，第 2 次 = 按 hash 回查台账 id。"""
+    session = AsyncMock()
+    inserted = MagicMock()
+    inserted.rowcount = len(ledger_rows)
+    selected = MagicMock()
+    selected.all.return_value = ledger_rows
+    session.execute = AsyncMock(side_effect=[inserted, selected])
+    return session
+
+
+def _insight(**overrides) -> dict:
+    base = {"title": "政策驱动放量反弹次日分化", "body": "放量反弹次日大概率分化"}
+    base.update(overrides)
+    return base
+
+
+async def _register_with_insights(session, extraction, sediment) -> None:
+    mocks = _register_mocks(extraction)
+    llm_p, cal_p, snap_p = _register_patches(mocks)
+    spy = _SpyInsert(prediction_ledger.AgentPredictionLedger)
+    with (
+        llm_p,
+        cal_p,
+        snap_p,
+        patch.object(prediction_ledger, "pg_insert", lambda table: spy),
+        patch(
+            "app.services.trading.agent_memory_service.sediment_market_insights",
+            sediment,
+        ),
+    ):
+        await prediction_ledger.register_predictions(
+            session, trade_date=_ON_DATE, contents={"market": "复盘文本"}
+        )
+
+
+@pytest.mark.unit
+class TestInsightSupportingPredictions:
+    def test_defaults_to_empty(self) -> None:
+        assert MarketInsightItem(title="t", body="b").supporting_predictions == []
+
+    def test_non_int_elements_dropped(self) -> None:
+        item = MarketInsightItem(
+            title="t", body="b", supporting_predictions=["0", 1.5, None, True, 2]
+        )
+        assert item.supporting_predictions == [2]
+
+    def test_non_list_becomes_empty(self) -> None:
+        item = MarketInsightItem(title="t", body="b", supporting_predictions="0")
+        assert item.supporting_predictions == []
+
+    @pytest.mark.asyncio
+    async def test_indices_resolved_to_ledger_ids(self) -> None:
+        first, second = _item(), _item(prediction="次日上涨家数超 3000")
+        sediment = AsyncMock(return_value=1)
+        await _register_with_insights(
+            _link_session(
+                [(101, _prediction_hash(first)), (102, _prediction_hash(second))]
+            ),
+            _extraction(
+                predictions=[first, second],
+                insights=[_insight(supporting_predictions=[0, 1])],
+            ),
+            sediment,
+        )
+        payload = sediment.await_args.kwargs["insights"][0]
+        assert payload["prediction_ids"] == [101, 102]
+
+    @pytest.mark.asyncio
+    async def test_out_of_range_and_negative_dropped(self) -> None:
+        first = _item()
+        sediment = AsyncMock(return_value=1)
+        await _register_with_insights(
+            _link_session([(101, _prediction_hash(first))]),
+            _extraction(
+                predictions=[first],
+                insights=[_insight(supporting_predictions=[0, 3, -1])],
+            ),
+            sediment,
+        )
+        assert sediment.await_args.kwargs["insights"][0]["prediction_ids"] == [101]
+
+    @pytest.mark.asyncio
+    async def test_unknown_hash_dropped(self) -> None:
+        first, second = _item(), _item(prediction="次日上涨家数超 3000")
+        sediment = AsyncMock(return_value=1)
+        await _register_with_insights(
+            _link_session([(101, _prediction_hash(first))]),
+            _extraction(
+                predictions=[first, second],
+                insights=[_insight(supporting_predictions=[0, 1])],
+            ),
+            sediment,
+        )
+        assert sediment.await_args.kwargs["insights"][0]["prediction_ids"] == [101]
+
+    @pytest.mark.asyncio
+    async def test_duplicate_indices_deduped(self) -> None:
+        first = _item()
+        sediment = AsyncMock(return_value=1)
+        await _register_with_insights(
+            _link_session([(101, _prediction_hash(first))]),
+            _extraction(
+                predictions=[first], insights=[_insight(supporting_predictions=[0, 0])]
+            ),
+            sediment,
+        )
+        assert sediment.await_args.kwargs["insights"][0]["prediction_ids"] == [101]
+
+    @pytest.mark.asyncio
+    async def test_no_citation_skips_lookup(self) -> None:
+        first = _item()
+        session = _link_session([])
+        sediment = AsyncMock(return_value=1)
+        await _register_with_insights(
+            session,
+            _extraction(predictions=[first], insights=[_insight()]),
+            sediment,
+        )
+        assert sediment.await_args.kwargs["insights"][0]["prediction_ids"] == []
+        assert session.execute.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_no_predictions_skips_lookup(self) -> None:
+        session = AsyncMock()
+        sediment = AsyncMock(return_value=1)
+        await _register_with_insights(
+            session,
+            _extraction(
+                predictions=[], insights=[_insight(supporting_predictions=[0])]
+            ),
+            sediment,
+        )
+        assert sediment.await_args.kwargs["insights"][0]["prediction_ids"] == []
+        session.execute.assert_not_awaited()
