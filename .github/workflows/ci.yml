@@ -452,12 +452,19 @@ jobs:
           [ -n "$DEPLOY_ROOT" ] || { echo "ERROR: 未配置仓库变量 DEPLOY_ROOT" >&2; exit 1; }
           [ -d "$DEPLOY_ROOT" ] || { echo "ERROR: 部署根目录不存在：$DEPLOY_ROOT" >&2; exit 1; }
 
-      - name: Login to TCR / 登录腾讯云容器镜像服务
-        uses: docker/login-action@v4
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ secrets.TCR_USERNAME }}
-          password: ${{ secrets.TCR_PASSWORD }}
+      # 不用 docker/login-action：本机所有自托管 runner 同用户共用一把登录钥匙串（credsStore: osxkeychain），
+      # 任何 job 的 docker logout 都会抹掉共享凭据 → 别的 job 推送/拉取时退化为匿名（insufficient_scope）。
+      # DOCKER_AUTH_CONFIG 的内联凭据在 docker/cli / compose 里优先于钥匙串，本 job 不再 login/logout
+      # （azerothcore-wotlk PR #8 同款修复）。
+      - name: Set TCR auth / 内联凭据（DOCKER_AUTH_CONFIG）
+        env:
+          TCR_USERNAME: ${{ secrets.TCR_USERNAME }}
+          TCR_PASSWORD: ${{ secrets.TCR_PASSWORD }}
+        run: |
+          set -eu
+          [ -n "$TCR_USERNAME" ] && [ -n "$TCR_PASSWORD" ] || { echo "ERROR: TCR_USERNAME/TCR_PASSWORD 未配置" >&2; exit 1; }
+          auth=$(printf '%s:%s' "$TCR_USERNAME" "$TCR_PASSWORD" | base64 | tr -d '\n')
+          echo "DOCKER_AUTH_CONFIG={\"auths\":{\"${REGISTRY}\":{\"auth\":\"${auth}\"}}}" >> "$GITHUB_ENV"
 
       - name: Resolve tag / 解析镜像标签（与 docker-* job 同规则）
         id: vars
