@@ -425,6 +425,8 @@ CREATE TABLE IF NOT EXISTS user_watchlist (
     user_id    BIGINT NOT NULL REFERENCES "user"(id) ON DELETE CASCADE,
     stock_code VARCHAR(10) NOT NULL,
     tags       VARCHAR(50)[],
+    note       TEXT,
+    note_updated_at TIMESTAMPTZ,
     group_id   BIGINT NOT NULL REFERENCES user_watchlist_group(id),
     created_at TIMESTAMPTZ DEFAULT NOW(),
 

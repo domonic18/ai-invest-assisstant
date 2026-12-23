@@ -1,5 +1,12 @@
-import { CaretDownOutlined, CaretUpOutlined, EllipsisOutlined, MinusCircleOutlined } from '@ant-design/icons'
-import { Button, Dropdown, Empty, Popconfirm, message } from 'antd'
+import {
+  CaretDownOutlined,
+  CaretUpOutlined,
+  EditOutlined,
+  EllipsisOutlined,
+  FileTextOutlined,
+  MinusCircleOutlined,
+} from '@ant-design/icons'
+import { Button, Dropdown, Empty, Popconfirm, Tooltip, message } from 'antd'
 import type { MenuProps } from 'antd'
 import { useMemo, useRef, useState } from 'react'
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react'
@@ -7,11 +14,13 @@ import type { WatchlistGroup, WatchlistItem, WatchlistQuote } from '@ai-invest/s
 
 import { IntradaySpark } from '@/components/charts/IntradaySpark'
 import { isKlineHovered } from '@/components/charts/useKlineKeyboardNav'
-import { useMoveWatchlistItem } from '@/hooks/useWatchlistGroups'
+import { useUpdateWatchlistItem } from '@/hooks/useWatchlistGroups'
 import { useRemoveWatchlistItem } from '@/hooks/useWatchlist'
 import { useColorScheme } from '@/stores/settings'
 import { apiErrorMessage } from '@/utils/errorMessage'
 import { changeHex, formatPercent } from '@/utils/formatters'
+
+import { WatchlistItemFormModal } from './WatchlistItemFormModal'
 
 type SortField = 'changePct' | 'price' | 'amount' | 'name'
 type SortOrder = 'asc' | 'desc'
@@ -63,12 +72,22 @@ export function WatchlistStockList({
   onSelect,
 }: WatchlistStockListProps) {
   useColorScheme()
-  const moveItem = useMoveWatchlistItem()
+  const updateItem = useUpdateWatchlistItem()
   const removeItem = useRemoveWatchlistItem()
   const [sort, setSort] = useState<SortState | null>(null)
   // 删除/移动入口只在编辑管理模式出现，避免浏览时误触
   const [managing, setManaging] = useState(false)
+  const [editTarget, setEditTarget] = useState<WatchlistItem | null>(null)
   const listRef = useRef<HTMLDivElement | null>(null)
+
+  const moveItemTo = (item: WatchlistItem, groupId: number) =>
+    updateItem.mutate(
+      { itemId: item.id, data: { groupId } },
+      {
+        onSuccess: () => message.success('已移动'),
+        onError: (err) => message.error(apiErrorMessage(err, '移动失败')),
+      },
+    )
 
   const items = useMemo(() => {
     const source =
@@ -153,19 +172,13 @@ export function WatchlistStockList({
       .map((g) => ({ key: String(g.id), label: g.name })),
     onClick: ({ key, domEvent }) => {
       domEvent.stopPropagation()
-      moveItem.mutate(
-        { itemId: item.id, groupId: Number(key) },
-        {
-          onSuccess: () => message.success('已移动'),
-          onError: (err) => message.error(apiErrorMessage(err, '移动失败')),
-        },
-      )
+      moveItemTo(item, Number(key))
     },
   })
 
   const contextMenu = (item: WatchlistItem): MenuProps => {
     const moveTargets = groups.filter((g) => g.id !== item.groupId)
-    const items: MenuProps['items'] = []
+    const items: MenuProps['items'] = [{ key: 'edit', label: '编辑备注/标签' }]
     if (moveTargets.length > 0) {
       items.push({
         key: 'move',
@@ -179,6 +192,10 @@ export function WatchlistStockList({
       items,
       onClick: ({ key, domEvent }) => {
         domEvent.preventDefault()
+        if (key === 'edit') {
+          setEditTarget(item)
+          return
+        }
         if (key === 'delete') {
           removeItem.mutate(item.id, {
             onSuccess: () => message.success('已删除'),
@@ -187,13 +204,7 @@ export function WatchlistStockList({
           return
         }
         if (!key.startsWith('move:')) return
-        moveItem.mutate(
-          { itemId: item.id, groupId: Number(key.slice('move:'.length)) },
-          {
-            onSuccess: () => message.success('已移动'),
-            onError: (err) => message.error(apiErrorMessage(err, '移动失败')),
-          },
-        )
+        moveItemTo(item, Number(key.slice('move:'.length)))
       },
     }
   }
@@ -302,6 +313,14 @@ export function WatchlistStockList({
                     {item.market?.toLowerCase() === 'hk' && (
                       <span className="ml-1.5 font-sans text-[10px] text-[#8a6d1f]">延时15分</span>
                     )}
+                    {!managing && item.note && (
+                      <Tooltip title={<div className="whitespace-pre-wrap max-w-xs">{item.note}</div>}>
+                        <FileTextOutlined
+                          className="ml-1.5 font-sans text-[10px] text-gray-500"
+                          aria-label="有备注"
+                        />
+                      </Tooltip>
+                    )}
                   </div>
                 </div>
                 <IntradaySpark points={quote?.trend} changePct={quote?.changePct ?? null} width={64} />
@@ -313,19 +332,31 @@ export function WatchlistStockList({
                     {quote?.changePct != null ? formatPercent(quote.changePct) : '-'}
                   </div>
                 </div>
-                {managing && groups.length > 1 && (
+                {managing && (
                   <span className="shrink-0 flex items-center" onClick={(e) => e.stopPropagation()}>
-                    <Dropdown menu={moveMenu(item)} placement="bottomRight" trigger={['click']}>
-                      <Button type="text" size="small" icon={<EllipsisOutlined />} />
-                    </Dropdown>
+                    <Button
+                      type="text"
+                      size="small"
+                      icon={<EditOutlined />}
+                      aria-label={`编辑 ${quote?.name ?? item.code} 备注与标签`}
+                      onClick={() => setEditTarget(item)}
+                    />
+                    {groups.length > 1 && (
+                      <Dropdown menu={moveMenu(item)} placement="bottomRight" trigger={['click']}>
+                        <Button type="text" size="small" icon={<EllipsisOutlined />} />
+                      </Dropdown>
+                    )}
                   </span>
                 )}
-                </div>
-              </Dropdown>
+              </div>
+            </Dropdown>
             )
           })
         )}
       </div>
+      {editTarget && (
+        <WatchlistItemFormModal item={editTarget} onClose={() => setEditTarget(null)} />
+      )}
     </div>
   )
 }

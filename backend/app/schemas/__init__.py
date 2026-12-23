@@ -66,8 +66,8 @@ from app.schemas.user import (
     WatchlistGroupUpdate,
     WatchlistGroupWithItemsResponse,
     WatchlistItemCreate,
-    WatchlistItemMoveRequest,
     WatchlistItemResponse,
+    WatchlistItemUpdate,
 )
 
 __all__ = [
@@ -81,7 +81,7 @@ __all__ = [
     "WatchlistGroupUpdate",
     "WatchlistGroupWithItemsResponse",
     "WatchlistItemCreate",
-    "WatchlistItemMoveRequest",
+    "WatchlistItemUpdate",
     "WatchlistItemResponse",
     "AdminUserCreate",
     "AdminUserUpdate",

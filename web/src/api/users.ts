@@ -9,6 +9,7 @@ import type {
   ApiWatchlistGroupUpdate,
   ApiWatchlistGroupWithItemsResponse,
   ApiWatchlistItemResponse,
+  ApiWatchlistItemUpdateRequest,
   ApiWatchlistScreenshotRecognitionResponse,
 } from '@ai-invest/shared'
 import type { User } from '@ai-invest/shared'
@@ -67,10 +68,10 @@ export async function removeWatchlistItem(id: string) {
   await apiClient.delete(ENDPOINTS.users.watchlistItem(id))
 }
 
-export async function moveWatchlistItem(id: string, groupId: number) {
+export async function updateWatchlistItem(id: string, data: ApiWatchlistItemUpdateRequest) {
   const response = await apiClient.patch<ApiWatchlistItemResponse>(
     ENDPOINTS.users.watchlistItem(id),
-    { groupId },
+    data,
   )
   return mapWatchlistItem(response.data)
 }

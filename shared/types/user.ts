@@ -127,6 +127,8 @@ export interface ApiWatchlistItemResponse {
   stockCode: string
   market: string | null
   tags: string[] | null
+  note: string | null
+  noteUpdatedAt: string | null
   groupId: number
   createdAt: string
 }
@@ -158,8 +160,11 @@ export interface ApiWatchlistGroupReorderRequest {
   groupIds: number[]
 }
 
-export interface ApiWatchlistItemMoveRequest {
-  groupId: number
+/** 自选股条目部分更新：groupId 移动 / note 备注（null 或 "" 清空）/ tags 标签（[] 或 null 清空）；未传字段不动 */
+export interface ApiWatchlistItemUpdateRequest {
+  groupId?: number
+  note?: string | null
+  tags?: string[] | null
 }
 
 export interface ApiWatchlistScreenshotRecognitionItem {

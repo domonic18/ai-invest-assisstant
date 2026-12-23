@@ -1,5 +1,6 @@
-"""MCP 自选股工具测试（读写 scope 门禁 / 参数校验 / 服务层复用）。"""
+"""MCP 自选股工具测试（读写 scope 门禁 / 参数校验 / 服务层复用 / #225 备注与标签）。"""
 
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -9,7 +10,7 @@ from mcp.server.fastmcp.exceptions import ToolError
 
 from app.api.v1.mcp import tools as mcp_tools
 from app.core.exceptions import BadRequestError
-from app.schemas.user import WatchlistBatchResponse
+from app.schemas.user import MAX_WATCHLIST_NOTE_LENGTH, WatchlistBatchResponse
 
 pytestmark = pytest.mark.unit
 
@@ -53,6 +54,19 @@ def _group(name: str = "默认分组", *, is_default: bool = True) -> SimpleName
     )
 
 
+def _item(stock_code: str = "600519", group_id: int = 1, **overrides) -> SimpleNamespace:
+    base = dict(
+        id=11,
+        stock_code=stock_code,
+        group_id=group_id,
+        note=None,
+        note_updated_at=None,
+        tags=None,
+    )
+    base.update(overrides)
+    return SimpleNamespace(**base)
+
+
 def test_watchlist_read_requires_read_scope():
     with _auth(["watchlist:write"]):
         with pytest.raises(ToolError, match="watchlist:read"):
@@ -94,6 +108,9 @@ def test_get_watchlist_filters_by_group_name():
         stock_code="600519",
         market="sh",
         group_id=1,
+        tags=["龙头"],
+        note="等待突破",
+        note_updated_at=datetime(2026, 12, 16, 8, 30, tzinfo=timezone.utc),
         created_at=MagicMock(),
     )
     group = _group("日周60", is_default=False)
@@ -111,7 +128,39 @@ def test_get_watchlist_filters_by_group_name():
         result = _run(mcp_tools.get_watchlist("日周60"))
 
     assert result["groups"][0]["name"] == "日周60"
-    assert result["groups"][0]["stocks"][0]["stock_name"] == "贵州茅台"
+    stock = result["groups"][0]["stocks"][0]
+    assert stock["stock_name"] == "贵州茅台"
+    assert stock["tags"] == ["龙头"]
+    assert stock["note"] == "等待突破"
+    assert stock["note_updated_at"] == "2026-12-16T08:30:00+00:00"
+
+
+def test_get_watchlist_serializes_note_defaults_for_legacy_rows():
+    ctx, _ = _session_ctx()
+    item = SimpleNamespace(
+        stock_code="600519",
+        market="sh",
+        group_id=1,
+        tags=None,
+        note=None,
+        note_updated_at=None,
+        created_at=MagicMock(),
+    )
+    group = _group()
+    group.items = [item]
+    with _auth(["watchlist:read"]), patch.object(
+        mcp_tools, "AsyncSessionLocal", return_value=ctx
+    ), patch(WATCHLIST_SERVICE) as service_cls, patch(
+        "app.repositories.market.stock_repository.StockRepository"
+    ) as stock_repo_cls:
+        service_cls.return_value.list_groups_with_items = AsyncMock(return_value=[group])
+        stock_repo_cls.return_value.get_names_by_codes = AsyncMock(return_value={})
+        result = _run(mcp_tools.get_watchlist())
+
+    stock = result["groups"][0]["stocks"][0]
+    assert stock["tags"] == []
+    assert stock["note"] is None
+    assert stock["note_updated_at"] is None
 
 
 def test_get_watchlist_missing_group_returns_hint():
@@ -275,7 +324,177 @@ def test_manage_group_delete_maps_service_error():
     assert result == {"error": "Default group cannot be deleted"}
 
 
-def test_register_tools_exposes_nineteen_tools():
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda: mcp_tools.update_watchlist_note("600519", "备注"),
+        lambda: mcp_tools.update_watchlist_tags("600519", ["龙头"]),
+    ],
+)
+def test_update_note_and_tags_require_write_scope(call):
+    with _auth(["watchlist:read"]):
+        with pytest.raises(ToolError, match="watchlist:write"):
+            _run(call())
+
+
+@pytest.mark.parametrize(
+    "call, marker",
+    [
+        (lambda: mcp_tools.update_watchlist_note("  ", "备注"), "stock_code"),
+        (
+            lambda: mcp_tools.update_watchlist_note("600519", "x" * (MAX_WATCHLIST_NOTE_LENGTH + 1)),
+            "note 最长",
+        ),
+        (lambda: mcp_tools.update_watchlist_tags("", ["a"]), "stock_code"),
+        (lambda: mcp_tools.update_watchlist_tags("600519", [f"t{i}" for i in range(11)]), "最多"),
+        (lambda: mcp_tools.update_watchlist_tags("600519", ["x" * 51]), "字符"),
+    ],
+)
+def test_update_note_and_tags_reject_params_before_db(call, marker):
+    with _auth(["watchlist:write"]), patch.object(mcp_tools, "AsyncSessionLocal") as session_cls:
+        result = _run(call())
+
+    assert marker in result["error"]
+    session_cls.assert_not_called()
+
+
+def test_update_note_missing_stock_or_group():
+    ctx, _ = _session_ctx()
+    with _auth(["watchlist:write"]), patch.object(
+        mcp_tools, "AsyncSessionLocal", return_value=ctx
+    ), patch(WATCHLIST_SERVICE) as service_cls:
+        service_cls.return_value.get_item_by_stock_code = AsyncMock(return_value=None)
+        service_cls.return_value.update_item_note = AsyncMock()
+        result = _run(mcp_tools.update_watchlist_note("600519", "备注"))
+
+    assert "不存在" in result["error"]
+    service_cls.return_value.update_item_note.assert_not_awaited()
+
+    target = _group("日周60", is_default=False)
+    target.id = 2
+    with _auth(["watchlist:write"]), patch.object(
+        mcp_tools, "AsyncSessionLocal", return_value=ctx
+    ), patch(WATCHLIST_SERVICE) as service_cls:
+        service_cls.return_value.get_item_by_stock_code = AsyncMock(return_value=_item())
+        service_cls.return_value.get_group_by_name = AsyncMock(return_value=None)
+        service_cls.return_value.list_groups_with_items = AsyncMock(return_value=[_group()])
+        service_cls.return_value.update_item_tags = AsyncMock()
+        result = _run(mcp_tools.update_watchlist_tags("600519", ["a"], group_name="X"))
+
+    assert result["available_groups"] == ["默认分组"]
+    service_cls.return_value.update_item_tags.assert_not_awaited()
+
+
+def test_update_note_group_mismatch_does_not_modify():
+    ctx, _ = _session_ctx()
+    target = _group("日周60", is_default=False)
+    target.id = 2
+    with _auth(["watchlist:write"]), patch.object(
+        mcp_tools, "AsyncSessionLocal", return_value=ctx
+    ), patch(WATCHLIST_SERVICE) as service_cls:
+        service_cls.return_value.get_item_by_stock_code = AsyncMock(
+            return_value=_item(group_id=1)
+        )
+        service_cls.return_value.get_group_by_name = AsyncMock(return_value=target)
+        service_cls.return_value.update_item_note = AsyncMock()
+        result = _run(mcp_tools.update_watchlist_note("600519", "备注", group_name="日周60"))
+
+    assert "不在分组" in result["error"]
+    assert result["actual_group_id"] == 1
+    service_cls.return_value.update_item_note.assert_not_awaited()
+
+
+def test_update_note_writes_and_returns_payload():
+    ctx, _ = _session_ctx()
+    updated = _item(
+        note="龙头，等待突破",
+        note_updated_at=datetime(2026, 12, 16, 8, 30, tzinfo=timezone.utc),
+    )
+    with _auth(["watchlist:write"]), patch.object(
+        mcp_tools, "AsyncSessionLocal", return_value=ctx
+    ), patch(WATCHLIST_SERVICE) as service_cls:
+        service_cls.return_value.get_item_by_stock_code = AsyncMock(return_value=_item())
+        service_cls.return_value.update_item_note = AsyncMock(return_value=updated)
+        service_cls.return_value.get_group_name = AsyncMock(return_value="默认分组")
+        result = _run(mcp_tools.update_watchlist_note(" 600519 ", "  龙头，等待突破  "))
+
+    service_cls.return_value.update_item_note.assert_awaited_once_with(7, 11, "龙头，等待突破")
+    assert result == {
+        "stock_code": "600519",
+        "group_id": 1,
+        "group_name": "默认分组",
+        "note": "龙头，等待突破",
+        "note_updated_at": "2026-12-16T08:30:00+00:00",
+        "tags": [],
+        "cleared": False,
+    }
+
+
+def test_update_note_blank_clears():
+    ctx, _ = _session_ctx()
+    with _auth(["watchlist:write"]), patch.object(
+        mcp_tools, "AsyncSessionLocal", return_value=ctx
+    ), patch(WATCHLIST_SERVICE) as service_cls:
+        service_cls.return_value.get_item_by_stock_code = AsyncMock(return_value=_item())
+        service_cls.return_value.update_item_note = AsyncMock(return_value=_item())
+        service_cls.return_value.get_group_name = AsyncMock(return_value="默认分组")
+        result = _run(mcp_tools.update_watchlist_note("600519", ""))
+
+    service_cls.return_value.update_item_note.assert_awaited_once_with(7, 11, None)
+    assert result["cleared"] is True
+    assert result["note"] is None
+    assert result["note_updated_at"] is None
+
+
+def test_update_tags_normalizes_and_clears():
+    ctx, _ = _session_ctx()
+    with _auth(["watchlist:write"]), patch.object(
+        mcp_tools, "AsyncSessionLocal", return_value=ctx
+    ), patch(WATCHLIST_SERVICE) as service_cls:
+        service_cls.return_value.get_item_by_stock_code = AsyncMock(return_value=_item())
+        service_cls.return_value.update_item_tags = AsyncMock(
+            return_value=_item(tags=["龙头", "低估值"])
+        )
+        service_cls.return_value.get_group_name = AsyncMock(return_value="默认分组")
+        result = _run(mcp_tools.update_watchlist_tags("600519", [" 龙头 ", "龙头", "低估值"]))
+
+    service_cls.return_value.update_item_tags.assert_awaited_once_with(
+        7, 11, ["龙头", "低估值"]
+    )
+    assert result["tags"] == ["龙头", "低估值"]
+    assert "cleared" not in result
+
+    with _auth(["watchlist:write"]), patch.object(
+        mcp_tools, "AsyncSessionLocal", return_value=ctx
+    ), patch(WATCHLIST_SERVICE) as service_cls:
+        service_cls.return_value.get_item_by_stock_code = AsyncMock(return_value=_item())
+        service_cls.return_value.update_item_tags = AsyncMock(return_value=_item())
+        service_cls.return_value.get_group_name = AsyncMock(return_value="默认分组")
+        result = _run(mcp_tools.update_watchlist_tags("600519", []))
+
+    service_cls.return_value.update_item_tags.assert_awaited_once_with(7, 11, None)
+    assert result["tags"] == []
+
+
+def test_update_tags_group_mismatch_does_not_modify():
+    ctx, _ = _session_ctx()
+    target = _group("日周60", is_default=False)
+    target.id = 2
+    with _auth(["watchlist:write"]), patch.object(
+        mcp_tools, "AsyncSessionLocal", return_value=ctx
+    ), patch(WATCHLIST_SERVICE) as service_cls:
+        service_cls.return_value.get_item_by_stock_code = AsyncMock(
+            return_value=_item(group_id=1)
+        )
+        service_cls.return_value.get_group_by_name = AsyncMock(return_value=target)
+        service_cls.return_value.update_item_tags = AsyncMock()
+        result = _run(mcp_tools.update_watchlist_tags("600519", ["a"], group_name="日周60"))
+
+    assert "不在分组" in result["error"]
+    service_cls.return_value.update_item_tags.assert_not_awaited()
+
+
+def test_register_tools_exposes_twenty_one_tools():
     mcp = MagicMock()
     mcp_tools.register_tools(mcp)
-    assert mcp.add_tool.call_count == 19
+    assert mcp.add_tool.call_count == 21
