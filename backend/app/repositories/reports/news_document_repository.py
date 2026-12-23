@@ -28,6 +28,7 @@ class NewsDocumentRepository(BaseRepository[NewsDocument]):
         q: str | None = None,
         broker: str | None = None,
         industry: str | None = None,
+        rating: str | None = None,
         start_date: date | None = None,
         end_date: date | None = None,
     ) -> Any:
@@ -46,6 +47,8 @@ class NewsDocumentRepository(BaseRepository[NewsDocument]):
             )
         if broker:
             stmt = stmt.where(NewsDocument.extra["broker"].astext == broker)
+        if rating:
+            stmt = stmt.where(NewsDocument.extra["rating"].astext == rating)
         if industry:
             stmt = stmt.where(NewsDocument.industry_tags.contains([industry]))
         if start_date:
@@ -64,6 +67,7 @@ class NewsDocumentRepository(BaseRepository[NewsDocument]):
         q: str | None = None,
         broker: str | None = None,
         industry: str | None = None,
+        rating: str | None = None,
         start_date: date | None = None,
         end_date: date | None = None,
         order_by: Any | None = None,
@@ -85,6 +89,7 @@ class NewsDocumentRepository(BaseRepository[NewsDocument]):
             "q": q,
             "broker": broker,
             "industry": industry,
+            "rating": rating,
             "start_date": start_date,
             "end_date": end_date,
         }

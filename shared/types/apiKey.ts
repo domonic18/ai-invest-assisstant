@@ -31,7 +31,7 @@ export const API_KEY_SCOPE_LABELS: Record<string, string> = {
   'kb:read': '知识库检索',
   'watchlist:read': '自选股只读',
   'watchlist:write': '自选股写入',
-  'reports:read': '财报只读',
+  'reports:read': '研报只读',
   'reports:collect': '财报补采',
 }
 
