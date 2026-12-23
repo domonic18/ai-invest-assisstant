@@ -2,7 +2,7 @@
 
 工具层只做三件事：Scope 校验、参数解析、复用服务层取数后裁剪输出。
 开放范围：9 个只读工具（P0）+ 6 个自选股工具（P1，读写 scope 分离）
-+ 1 个运营健康快照（health:read，ops PAT 专用）；
++ 1 个运营健康快照（health:read，ops PAT 专用）+ 3 个研报只读工具（#224，reports:read）；
 交易写操作（下单/计划）与 LLM 生成入口不在此开放。业务失败返回
 ``{"error": ...}``，鉴权/越权以 ``ToolError`` 返回（客户端可区分协议错误与业务空态）。
 """
@@ -19,6 +19,7 @@ from app.core.constants import (
     API_KEY_SCOPE_HEALTH_READ,
     API_KEY_SCOPE_KB_READ,
     API_KEY_SCOPE_MARKET_READ,
+    API_KEY_SCOPE_REPORTS_READ,
     API_KEY_SCOPE_TRADING_READ,
     API_KEY_SCOPE_WATCHLIST_READ,
     API_KEY_SCOPE_WATCHLIST_WRITE,
@@ -27,6 +28,11 @@ from app.core.database import AsyncSessionLocal
 
 _MAX_ANOMALY_LIMIT = 50
 _MAX_WATCHLIST_BATCH = 50
+_MIN_RESEARCH_DAYS = 1
+_MAX_RESEARCH_DAYS = 365
+_DEFAULT_RESEARCH_DAYS = 90
+_MIN_FULL_TEXT_CHARS = 500
+_MAX_FULL_TEXT_CHARS = 20000
 
 
 def _require_scope(scope: str) -> int:
@@ -384,6 +390,237 @@ async def search_knowledge_base(
     )
 
 
+def _research_window(
+    start_date: str | None, end_date: str | None, days: int | None, default_days: int
+) -> tuple[date | None, date | None, str | None]:
+    """解析研报时间窗：start/end 成对优先，否则以今天为终点回看 days（1-365）。
+
+    返回 ``(window_start, window_end, error)``。
+    """
+    from app.services.reports.research_aggregate import resolve_window
+
+    parsed_start, error = _parse_date(start_date, "start_date")
+    if error:
+        return None, None, error
+    parsed_end, error = _parse_date(end_date, "end_date")
+    if error:
+        return None, None, error
+    if (parsed_start is None) != (parsed_end is None):
+        return None, None, "自定义区间须同时提供 start_date 与 end_date"
+    lookback = default_days if days is None else days
+    if not _MIN_RESEARCH_DAYS <= lookback <= _MAX_RESEARCH_DAYS:
+        return None, None, (
+            f"days 须在 {_MIN_RESEARCH_DAYS}-{_MAX_RESEARCH_DAYS}，当前 {lookback}"
+        )
+    if parsed_start is not None and parsed_end is not None and parsed_start > parsed_end:
+        return None, None, "start_date 不能晚于 end_date"
+    window_start, window_end = resolve_window(
+        start_date=parsed_start, end_date=parsed_end, days=lookback
+    )
+    return window_start, window_end, None
+
+
+def _research_item(row: Any) -> dict[str, Any]:
+    extra = row.extra or {}
+    tags = row.industry_tags or []
+    low = extra.get("aim_price_low")
+    high = extra.get("aim_price_high")
+    return {
+        "id": row.id,
+        "stock_code": row.stock_code,
+        "stock_name": extra.get("stock_name"),
+        "title": row.title,
+        "broker": extra.get("broker"),
+        "author": extra.get("author"),
+        "rating": extra.get("rating"),
+        "rating_change": extra.get("rating_change"),
+        "publish_date": row.publish_date.date().isoformat() if row.publish_date else None,
+        "industry": tags[0] if tags else None,
+        "target_price": (
+            {"low": low, "high": high} if low is not None or high is not None else None
+        ),
+        "eps_forecast": extra.get("eps_forecast"),
+        "pages": extra.get("pages"),
+        "has_summary": bool(row.summary),
+        "has_pdf": bool(extra.get("file_path")),
+        "source_url": row.source_url,
+    }
+
+
+async def search_research_reports(
+    query: str | None = None,
+    stock_code: str | None = None,
+    industry: str | None = None,
+    broker: str | None = None,
+    rating: str | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    days: int | None = None,
+    limit: int = 20,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """检索券商研报元数据（只读，不触发 LLM）。
+
+    query 只匹配标题；start_date/end_date 成对给出时优先，否则按 days 以今天为
+    终点回看。rating_change 为来源方原始编码，不解释升降。
+
+    Args:
+        query: 标题关键词。
+        stock_code: 股票代码，如 "600519"。
+        industry: 行业标签（精确匹配）。
+        broker: 券商简称（精确匹配）。
+        rating: 评级（精确匹配，如 "买入" / "增持"）。
+        start_date: 发布日期区间起点 YYYY-MM-DD（须与 end_date 成对）。
+        end_date: 发布日期区间终点 YYYY-MM-DD（须与 start_date 成对）。
+        days: 回看天数（1-365，默认 90），与区间二选一。
+        limit: 返回条数上限（1-50，默认 20）。
+        offset: 分页偏移量。
+    """
+    _require_scope(API_KEY_SCOPE_REPORTS_READ)
+    window_start, window_end, error = _research_window(
+        start_date, end_date, days, _DEFAULT_RESEARCH_DAYS
+    )
+    if error:
+        return {"error": error}
+    if offset < 0:
+        return {"error": "offset 不能为负"}
+
+    from app.services.reports.research_service import ResearchService
+
+    async with AsyncSessionLocal() as session:
+        rows, total = await ResearchService(session).list_reports(
+            stock_code=(stock_code or "").strip() or None,
+            q=(query or "").strip() or None,
+            broker=(broker or "").strip() or None,
+            industry=(industry or "").strip() or None,
+            rating=(rating or "").strip() or None,
+            start_date=window_start,
+            end_date=window_end,
+            page_size=_clamp_limit(limit),
+            offset=offset,
+        )
+
+    items = [_research_item(row) for row in rows]
+    payload: dict[str, Any] = {
+        "total": total,
+        "returned": len(items),
+        "offset": offset,
+        "items": items,
+    }
+    if not items:
+        payload["note"] = "窗口内无匹配研报；可放宽 days、去掉 rating/broker 或改用 query。"
+    return payload
+
+
+async def get_research_report(
+    report_id: int,
+    section: str | None = None,
+    max_chars: int = 6000,
+) -> dict[str, Any]:
+    """读取单篇研报：元数据 + 已缓存 AI 摘要（只读，绝不触发 LLM 生成）。
+
+    摘要未生成时返回 summary_status="not_ready"（站内打开研报详情会触发生成）。
+
+    Args:
+        report_id: 研报 id（search_research_reports 返回的 items[].id）。
+        section: core_logic / earnings_forecast / risk_warning 只取该小节；
+            full_text 取 PDF 抽取全文的开头片段；缺省返回整段缓存摘要。
+        max_chars: full_text 片段字符上限（500-20000，默认 6000）。
+    """
+    from app.services.reports.research_aggregate import (
+        SUMMARY_SECTIONS,
+        parse_summary_header,
+        slice_summary_section,
+    )
+
+    _require_scope(API_KEY_SCOPE_REPORTS_READ)
+    allowed_sections = (*SUMMARY_SECTIONS, "full_text")
+    if section is not None and section not in allowed_sections:
+        return {
+            "error": f"无效的 section：{section}（应为 {' / '.join(allowed_sections)} 或不传）"
+        }
+    chars = max(_MIN_FULL_TEXT_CHARS, min(max_chars, _MAX_FULL_TEXT_CHARS))
+
+    from app.services.reports.research_service import ResearchService
+
+    async with AsyncSessionLocal() as session:
+        service = ResearchService(session)
+        report = await service.get_report(report_id)
+        if report is None or report.doc_type != "research":
+            return {"error": f"研报 {report_id} 不存在"}
+        cached = await service.get_cached_summary(report)
+        try:
+            pdf_url = await service.get_pdf_url(report_id)
+        except Exception:  # noqa: BLE001 -- MinIO 不可用不应拖垮只读接口
+            pdf_url = None
+        full_text = (
+            await service.get_full_text(report, max_chars=chars)
+            if section == "full_text"
+            else None
+        )
+
+    summary = cached["summary"]
+    if section in SUMMARY_SECTIONS:
+        summary = slice_summary_section(summary, section) if summary else None
+    payload = _research_item(report)
+    payload.update(
+        {
+            "pdf_url": pdf_url,
+            "summary_status": cached["summary_status"],
+            "summary": summary,
+            "summary_fields": parse_summary_header(cached["summary"]),
+            "section": section,
+            "full_text": full_text,
+        }
+    )
+    return payload
+
+
+async def summarize_research_reports(
+    stock_code: str | None = None,
+    industry: str | None = None,
+    broker: str | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    days: int = 90,
+) -> dict[str, Any]:
+    """跨研报规则聚合（只读、不调 LLM）。
+
+    输出评级分布 / 共识评级 / 目标价区间 / 盈利预测区间 / 评级变化 / 关键词主题。
+    共识是计数与区间而非语义判断；rating_change 为来源方原始编码，不解释升降。
+    最多聚合 300 篇，超出按最新截断并标 truncated=true。
+
+    Args:
+        stock_code: 股票代码（与 industry 至少给一个）。
+        industry: 行业标签（与 stock_code 至少给一个）。
+        broker: 券商简称过滤。
+        start_date: 发布日期区间起点 YYYY-MM-DD（须与 end_date 成对）。
+        end_date: 发布日期区间终点 YYYY-MM-DD（须与 start_date 成对）。
+        days: 回看天数（1-365，默认 90），与区间二选一。
+    """
+    _require_scope(API_KEY_SCOPE_REPORTS_READ)
+    code = (stock_code or "").strip()
+    tag = (industry or "").strip()
+    if not code and not tag:
+        return {"error": "stock_code 与 industry 至少提供一个"}
+    window_start, window_end, error = _research_window(start_date, end_date, days, days)
+    if error:
+        return {"error": error}
+
+    from app.services.reports.research_aggregate import summarize_reports
+
+    async with AsyncSessionLocal() as session:
+        return await summarize_reports(
+            session,
+            stock_code=code or None,
+            industry=tag or None,
+            broker=(broker or "").strip() or None,
+            start_date=window_start,
+            end_date=window_end,
+            days=days,
+        )
+
+
 def _group_payload(group: Any) -> dict[str, Any]:
     return {
         "id": group.id,
@@ -687,6 +924,9 @@ def register_tools(mcp: FastMCP) -> None:
         get_trading_review,
         get_trading_selections,
         search_knowledge_base,
+        search_research_reports,
+        get_research_report,
+        summarize_research_reports,
         list_watchlist_groups,
         get_watchlist,
         add_watchlist_stocks,
