@@ -5,8 +5,10 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, File, UploadFile, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.exceptions import BadRequestError
 from app.dependencies import ai_quota_gate, get_current_user, get_db
 from app.models.user import User
+from app.models.watchlist import UserWatchlist
 from app.schemas.market import WatchlistQuoteItem
 from app.schemas.user import (
     PasswordChangeRequest,
@@ -21,8 +23,8 @@ from app.schemas.user import (
     WatchlistGroupUpdate,
     WatchlistGroupWithItemsResponse,
     WatchlistItemCreate,
-    WatchlistItemMoveRequest,
     WatchlistItemResponse,
+    WatchlistItemUpdate,
     WatchlistScreenshotRecognitionResponse,
 )
 from app.services.market import market_service
@@ -206,16 +208,29 @@ async def reorder_watchlist_groups(
 
 
 @router.patch("/watchlist/items/{item_id}", response_model=WatchlistItemResponse)
-async def move_watchlist_item(
+async def update_watchlist_item(
     item_id: int,
-    data: WatchlistItemMoveRequest,
+    data: WatchlistItemUpdate,
     current_user: Annotated[User, Depends(get_current_user)],
     session: Annotated[AsyncSession, Depends(get_db)],
 ) -> WatchlistItemResponse:
-    """移动自选股到目标分组。"""
-    item = await WatchlistService(session).move_watchlist_item(
-        current_user.id, item_id, data.group_id
-    )
+    """部分更新自选股：groupId 移动 / note 备注（null 或 "" 清空）/ tags 标签（[] 或 null 清空）；未传字段不动。"""
+    provided = data.model_fields_set
+    # 先做完全部参数校验再落库，避免部分字段已写入再报 400
+    group_id = data.group_id if "group_id" in provided else None
+    if "group_id" in provided and group_id is None:
+        raise BadRequestError("groupId 不能为 null")
+
+    service = WatchlistService(session)
+    item: UserWatchlist | None = None
+    if "note" in provided:
+        item = await service.update_item_note(current_user.id, item_id, data.note)
+    if "tags" in provided:
+        item = await service.update_item_tags(current_user.id, item_id, data.tags)
+    if group_id is not None:
+        item = await service.move_watchlist_item(current_user.id, item_id, group_id)
+    if item is None:
+        raise BadRequestError("至少提供一个字段：groupId / note / tags")
     return WatchlistItemResponse.model_validate(item)
 
 

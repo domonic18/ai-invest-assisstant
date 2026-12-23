@@ -125,7 +125,7 @@ cc-connect 一个 project 对应一个飞书机器人 + 一套静态 MCP 配置�
 ①一用户一 project/bot；②平台自建飞书机器人，按 `open_id` 映射平台用户后注入 Key；
 ③客户端支持按会话传 Header。P0 先完成服务端多租户底座，不阻塞单用户上线。
 
-## 5. 工具契约（P0：9 个只读 + P1：6 个自选股工具 + #224：3 个研报只读工具）
+## 5. 工具契约（P0：9 个只读 + P1：6 个自选股工具 + #224：3 个研报只读工具 + #225：2 个自选股备注/标签工具）
 
 通用约定：日期参数 `YYYY-MM-DD`，缺省取最新交易日；所有工具返回 JSON 对象，
 业务性失败返回 `{"error": "..."}`，鉴权/参数错误以 MCP ToolError 返回。
@@ -149,14 +149,17 @@ cc-connect 一个 project 对应一个飞书机器人 + 一套静态 MCP 配置�
 ### 5.2 P1 自选股读写工具
 
 写操作只作用于 Key 所属用户的自选股（与站内个人设置同源），默认分组不可改名或删除。
+备注与标签是**覆盖式**写：传 `null` / 空白即清空；标签 trim + 去重，最多 10 个、单个 ≤50 字符，备注 ≤2000 字符。
 
 | 工具 | Scope | 参数 | 返回要点 |
 |---|---|---|---|
 | `list_watchlist_groups` | watchlist:read | — | `groups[{id,name,is_default,ai_review_enabled,stock_count}]` |
-| `get_watchlist` | watchlist:read | `group_name?` | 分组及 `stocks[{stock_code,stock_name,market,group_id,added_at}]` |
+| `get_watchlist` | watchlist:read | `group_name?` | 分组及 `stocks[{stock_code,stock_name,market,group_id,added_at,tags,note,note_updated_at}]` |
 | `add_watchlist_stocks` | watchlist:write | `stock_codes[]` / `group_name?` / `new_group_name?` / `tags?` | `created` / `duplicated` / `invalid`（单次 ≤50，分组参数互斥） |
 | `remove_watchlist_stocks` | watchlist:write | `stock_codes[]` / `group_name?` | `removed` / `not_found` / `mismatch[{stock_code,actual_group}]` |
 | `move_watchlist_stock` | watchlist:write | `stock_code` / `target_group_name` | 移动结果（新分组与来源分组 id） |
+| `update_watchlist_note` | watchlist:write | `stock_code` / `note`（`null` 或空白 = 清空）/ `group_name?` | `stock_code` / `group_id` / `group_name` / `note` / `note_updated_at` / `cleared` |
+| `update_watchlist_tags` | watchlist:write | `stock_code` / `tags[]`（`null` 或 `[]` = 清空）/ `group_name?` | `stock_code` / `group_id` / `group_name` / `tags` / `note` / `note_updated_at` |
 | `manage_watchlist_group` | watchlist:write | `action`(create/rename/delete) / `name` / `new_name?` / `delete_items=false` | 分组信息或删除结果 |
 
 ### 5.3 研报只读工具（#224）
@@ -204,8 +207,8 @@ MCP 工具；已签发的旧 Key 需吊销重签才能获得后续新增的 scop
 ## 8. 验收标准
 
 1. 未携带/携带错误 Key 请求 `/api/v1/mcp` 返回 401；其余 REST 路由行为不变；
-2. 携带有效 Key 完成 MCP `initialize → tools/list → tools/call`，19 个工具均可见
-   （9 个只读 + 6 个自选股 + 1 个运维健康快照 `get_health_snapshot` + 3 个研报只读）；
+2. 携带有效 Key 完成 MCP `initialize → tools/list → tools/call`，21 个工具均可见
+   （9 个只读 + 8 个自选股 + 1 个运维健康快照 `get_health_snapshot` + 3 个研报只读）；
 3. 缺失 Scope 调用对应工具返回明确错误（提示所需 scope），不返回空数据；
 4. 两个不同用户的 Key 调用 `get_stock_anomaly` 与自选股工具，`is_watchlist` 与
    分组/股票列表各自独立，写操作互不影响；
@@ -219,4 +222,7 @@ MCP 工具；已签发的旧 Key 需吊销重签才能获得后续新增的 scop
 - **P1**：自选股分组与股票读写（6 个工具，已交付 2026-10-30）；财报三件套、调用审计与 Redis 限流待实现。
 - **#224 研报只读（已交付 2026-12-16）**：`search_research_reports` / `get_research_report` / `summarize_research_reports`，
   自助 scope 增 `reports:read`（旧 Key 需吊销重签）。
+- **#225 自选股备注/标签（已交付 2026-12-16）**：`user_watchlist.note` / `note_updated_at` 两列，Web 自选列表编辑入口，
+  MCP `update_watchlist_note` / `update_watchlist_tags`，`get_watchlist` 回 `tags` / `note` / `note_updated_at`；
+  无新增 scope，既有 `watchlist:write` Key 直接可用。
 - **P2**：cc-connect/飞书机器人接入、端到端验收、WorkBuddy 兼容性验证、多用户开通流程。

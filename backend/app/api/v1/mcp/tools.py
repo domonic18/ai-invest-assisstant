@@ -2,7 +2,8 @@
 
 工具层只做三件事：Scope 校验、参数解析、复用服务层取数后裁剪输出。
 开放范围：9 个只读工具（P0）+ 6 个自选股工具（P1，读写 scope 分离）
-+ 1 个运营健康快照（health:read，ops PAT 专用）+ 3 个研报只读工具（#224，reports:read）；
++ 1 个运营健康快照（health:read，ops PAT 专用）+ 3 个研报只读工具（#224，reports:read）
++ 2 个自选股备注/标签工具（#225，watchlist:write）；
 交易写操作（下单/计划）与 LLM 生成入口不在此开放。业务失败返回
 ``{"error": ...}``，鉴权/越权以 ``ToolError`` 返回（客户端可区分协议错误与业务空态）。
 """
@@ -643,7 +644,7 @@ async def list_watchlist_groups() -> dict[str, Any]:
 
 
 async def get_watchlist(group_name: str | None = None) -> dict[str, Any]:
-    """读取当前用户自选股（名称+代码+市场+加入日期），可按分组名精确过滤。
+    """读取当前用户自选股（名称+代码+市场+加入日期+标签+备注），可按分组名精确过滤。
 
     Args:
         group_name: 分组名，如「日周60」；缺省返回全部分组。
@@ -668,6 +669,11 @@ async def get_watchlist(group_name: str | None = None) -> dict[str, Any]:
                     "market": item.market,
                     "group_id": item.group_id,
                     "added_at": item.created_at.date().isoformat(),
+                    "tags": list(item.tags or []),
+                    "note": item.note,
+                    "note_updated_at": (
+                        item.note_updated_at.isoformat() if item.note_updated_at else None
+                    ),
                 }
                 for item in group.items
             ],
@@ -832,6 +838,127 @@ async def move_watchlist_stock(
     }
 
 
+async def _resolve_watchlist_item(
+    service: Any, user_id: int, stock_code: str, group_name: str | None
+) -> tuple[Any, dict[str, Any] | None]:
+    """按代码取自选项；给了 group_name 时校验归属（不匹配不修改）。返回 ``(item, error)``。"""
+    item = await service.get_item_by_stock_code(user_id, stock_code)
+    if item is None:
+        return None, {"error": f"自选股中不存在 {stock_code}，请先用 add_watchlist_stocks 添加"}
+    if group_name is None:
+        return item, None
+    group = await service.get_group_by_name(user_id, group_name)
+    if group is None:
+        groups = await service.list_groups_with_items(user_id)
+        return None, {
+            "error": f"未找到分组「{group_name}」",
+            "available_groups": [item.name for item in groups],
+        }
+    if item.group_id != group.id:
+        return None, {
+            "error": f"{stock_code} 不在分组「{group_name}」中，未做修改",
+            "actual_group_id": item.group_id,
+        }
+    return item, None
+
+
+def _watchlist_item_payload(item: Any, group_name: str | None) -> dict[str, Any]:
+    return {
+        "stock_code": item.stock_code,
+        "group_id": item.group_id,
+        "group_name": group_name,
+        "note": item.note,
+        "note_updated_at": item.note_updated_at.isoformat() if item.note_updated_at else None,
+        "tags": list(item.tags or []),
+    }
+
+
+async def update_watchlist_note(
+    stock_code: str,
+    note: str | None,
+    group_name: str | None = None,
+) -> dict[str, Any]:
+    """写入或清空自选股备注（写操作，覆盖式）。
+
+    note 传 null 或空白 = 清空；最长 2000 字符。group_name 可选校验：该股票不在
+    此分组时不修改并返回 error。
+
+    Args:
+        stock_code: 股票代码（须已在自选股中）。
+        note: 备注全文；null / 空白 = 清空。
+        group_name: 可选分组名校验。
+    """
+    user_id = _require_scope(API_KEY_SCOPE_WATCHLIST_WRITE)
+    code = stock_code.strip()
+    if not code:
+        return {"error": "stock_code 不能为空"}
+
+    from app.core.exceptions import AppError
+    from app.schemas.user import MAX_WATCHLIST_NOTE_LENGTH
+    from app.services.user.watchlist_service import WatchlistService
+
+    cleaned = (note or "").strip() or None
+    if cleaned and len(cleaned) > MAX_WATCHLIST_NOTE_LENGTH:
+        return {"error": f"note 最长 {MAX_WATCHLIST_NOTE_LENGTH} 字符，当前 {len(cleaned)}"}
+
+    async with AsyncSessionLocal() as session:
+        service = WatchlistService(session)
+        item, error = await _resolve_watchlist_item(service, user_id, code, group_name)
+        if error:
+            return error
+        try:
+            updated = await service.update_item_note(user_id, item.id, cleaned)
+        except AppError as exc:
+            return {"error": str(exc)}
+        name = await service.get_group_name(user_id, updated.group_id)
+    return {
+        **_watchlist_item_payload(updated, name),
+        "cleared": cleaned is None,
+    }
+
+
+async def update_watchlist_tags(
+    stock_code: str,
+    tags: list[str] | None,
+    group_name: str | None = None,
+) -> dict[str, Any]:
+    """覆盖式更新自选股标签（写操作）。
+
+    自动 trim / 去重；最多 10 个、单个最长 50 字符。tags 传 [] 或 null = 清空。
+    group_name 可选校验：该股票不在此分组时不修改并返回 error。
+
+    Args:
+        stock_code: 股票代码（须已在自选股中）。
+        tags: 标签全文列表；[] / null = 清空。
+        group_name: 可选分组名校验。
+    """
+    user_id = _require_scope(API_KEY_SCOPE_WATCHLIST_WRITE)
+    code = stock_code.strip()
+    if not code:
+        return {"error": "stock_code 不能为空"}
+
+    from app.core.exceptions import AppError
+    from app.schemas.user import normalize_watchlist_tags
+    from app.services.user.watchlist_service import WatchlistService
+
+    try:
+        normalized = normalize_watchlist_tags(tags)
+    except ValueError as exc:
+        return {"error": str(exc)}
+
+    async with AsyncSessionLocal() as session:
+        service = WatchlistService(session)
+        item, error = await _resolve_watchlist_item(service, user_id, code, group_name)
+        if error:
+            return error
+        try:
+            updated = await service.update_item_tags(user_id, item.id, normalized)
+        except AppError as exc:
+            return {"error": str(exc)}
+        name = await service.get_group_name(user_id, updated.group_id)
+    return _watchlist_item_payload(updated, name)
+
+
 async def manage_watchlist_group(
     action: str,
     name: str,
@@ -932,6 +1059,8 @@ def register_tools(mcp: FastMCP) -> None:
         add_watchlist_stocks,
         remove_watchlist_stocks,
         move_watchlist_stock,
+        update_watchlist_note,
+        update_watchlist_tags,
         manage_watchlist_group,
         get_health_snapshot,
     ):

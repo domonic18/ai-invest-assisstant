@@ -111,6 +111,8 @@ export interface WatchlistItem {
   market?: string | null
   name?: string
   tags: string[]
+  note: string | null
+  noteUpdatedAt: string | null
   groupId: number
   price?: number
   changePercent?: number

@@ -1,13 +1,17 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import type { ApiWatchlistGroupCreate, ApiWatchlistGroupUpdate } from '@ai-invest/shared'
+import type {
+  ApiWatchlistGroupCreate,
+  ApiWatchlistGroupUpdate,
+  ApiWatchlistItemUpdateRequest,
+} from '@ai-invest/shared'
 
 import {
   createWatchlistGroup,
   deleteWatchlistGroup,
   fetchWatchlistGroups,
-  moveWatchlistItem,
   reorderWatchlistGroups,
   updateWatchlistGroup,
+  updateWatchlistItem,
 } from '@/api/users'
 
 import { queryKeys } from './queryKeys'
@@ -69,11 +73,11 @@ export function useReorderWatchlistGroups() {
   })
 }
 
-export function useMoveWatchlistItem() {
+export function useUpdateWatchlistItem() {
   const invalidate = useInvalidateWatchlist()
   return useMutation({
-    mutationFn: ({ itemId, groupId }: { itemId: string; groupId: number }) =>
-      moveWatchlistItem(itemId, groupId),
+    mutationFn: ({ itemId, data }: { itemId: string; data: ApiWatchlistItemUpdateRequest }) =>
+      updateWatchlistItem(itemId, data),
     onSuccess: invalidate,
   })
 }

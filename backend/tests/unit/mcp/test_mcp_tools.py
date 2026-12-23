@@ -282,6 +282,8 @@ def test_all_tools_registered():
         "add_watchlist_stocks",
         "remove_watchlist_stocks",
         "move_watchlist_stock",
+        "update_watchlist_note",
+        "update_watchlist_tags",
         "manage_watchlist_group",
         "get_health_snapshot",
     ]
