@@ -5,6 +5,7 @@ from typing import Any
 import structlog
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.clock import utc_now
 from app.core.exceptions import BadRequestError, ConflictError, NotFoundError
 from app.models.user import User
 from app.models.watchlist import UserWatchlist, UserWatchlistGroup
@@ -160,6 +161,11 @@ class WatchlistService:
         """按股票代码取用户自选项（只读辅助，供工具层解析代码）。"""
         return await self.repo.get_by_user_and_stock(user_id, stock_code)
 
+    async def get_group_name(self, user_id: int, group_id: int) -> str | None:
+        """按 id 取用户分组名（只读辅助，供工具层回显）。"""
+        group = await self.group_repo.get_by_user_and_id(user_id, group_id)
+        return group.name if group else None
+
     async def add_watchlist_item(
         self, user: User, data: WatchlistItemCreate
     ) -> UserWatchlist:
@@ -309,6 +315,31 @@ class WatchlistService:
         if item.group_id == target_group_id:
             return item
         item.group_id = target_group_id
+        await self.session.commit()
+        await self.repo.refresh(item)
+        return item
+
+    async def update_item_note(
+        self, user_id: int, item_id: int, note: str | None
+    ) -> UserWatchlist:
+        """写入自选股备注（覆盖式）；空白视为清空，note 与 note_updated_at 同置 NULL。"""
+        item = await self._get_owned_item(user_id, item_id)
+        cleaned = (note or "").strip() or None
+        item.note = cleaned
+        item.note_updated_at = utc_now() if cleaned else None
+        await self.session.commit()
+        await self.repo.refresh(item)
+        return item
+
+    async def update_item_tags(
+        self, user_id: int, item_id: int, tags: list[str] | None
+    ) -> UserWatchlist:
+        """覆盖式更新自选股标签（调用方已 normalize）；空集落 NULL。
+
+        ARRAY 列不追踪原地变更，必须整体赋新 list。
+        """
+        item = await self._get_owned_item(user_id, item_id)
+        item.tags = list(tags) if tags else None
         await self.session.commit()
         await self.repo.refresh(item)
         return item

@@ -203,12 +203,13 @@ API_KEY_SCOPES: tuple[str, ...] = (
     API_KEY_SCOPE_HEALTH_READ,
 )
 
-# 个人设置自助签发的默认 scope：只授已上线的 MCP 工具（含 P1 自选股读写），
-# 财报与后续能力上线后再扩
+# 个人设置自助签发的默认 scope：只授已上线的 MCP 工具（含 P1 自选股读写与 #224 研报只读），
+# 后续能力上线后再扩；已签发的旧 Key 需吊销重签才能获得新增 scope
 API_KEY_SELF_SERVICE_SCOPES: tuple[str, ...] = (
     API_KEY_SCOPE_MARKET_READ,
     API_KEY_SCOPE_TRADING_READ,
     API_KEY_SCOPE_KB_READ,
     API_KEY_SCOPE_WATCHLIST_READ,
     API_KEY_SCOPE_WATCHLIST_WRITE,
+    API_KEY_SCOPE_REPORTS_READ,
 )

@@ -154,6 +154,8 @@ export function mapWatchlistItem(dto: ApiWatchlistItemResponse): WatchlistItem {
     code: dto.stockCode,
     market: dto.market,
     tags: dto.tags || [],
+    note: dto.note ?? null,
+    noteUpdatedAt: dto.noteUpdatedAt ?? null,
     groupId: dto.groupId,
     createdAt: dto.createdAt,
   }

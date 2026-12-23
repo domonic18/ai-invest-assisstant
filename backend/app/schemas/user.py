@@ -1,10 +1,36 @@
 """用户与自选股相关的 Pydantic schemas。"""
 
 from datetime import datetime
+from typing import Any
 
-from pydantic import EmailStr, Field
+from pydantic import EmailStr, Field, field_validator
 
 from app.schemas.base import CamelModel
+
+#: 自选股标签上限：单个字符数对齐 ``ARRAY(String(50))``，个数上限为产品约定
+MAX_WATCHLIST_TAGS = 10
+MAX_WATCHLIST_TAG_LENGTH = 50
+MAX_WATCHLIST_NOTE_LENGTH = 2000
+
+
+def normalize_watchlist_tags(tags: list[str] | None) -> list[str] | None:
+    """trim → 丢空串 → 去重保序；空集返回 None（落库 NULL）。
+
+    单个超长或总数超限抛 ``ValueError``（API 层转 422，MCP 层转 ``{"error"}``）。
+    """
+    if tags is None:
+        return None
+    normalized: list[str] = []
+    for raw in tags:
+        tag = raw.strip()
+        if not tag or tag in normalized:
+            continue
+        if len(tag) > MAX_WATCHLIST_TAG_LENGTH:
+            raise ValueError(f"标签单个不超过 {MAX_WATCHLIST_TAG_LENGTH} 字符：{tag}")
+        normalized.append(tag)
+    if len(normalized) > MAX_WATCHLIST_TAGS:
+        raise ValueError(f"标签最多 {MAX_WATCHLIST_TAGS} 个，当前 {len(normalized)}")
+    return normalized or None
 
 
 class MovingAverageConfig(CamelModel):
@@ -157,6 +183,8 @@ class WatchlistItemResponse(CamelModel):
     stock_code: str
     market: str | None = None
     tags: list[str] | None = None
+    note: str | None = None
+    note_updated_at: datetime | None = None
     group_id: int
     created_at: datetime
 
@@ -206,7 +234,26 @@ class WatchlistGroupReorderRequest(CamelModel):
     group_ids: list[int] = Field(..., min_length=1)
 
 
-class WatchlistItemMoveRequest(CamelModel):
-    """自选股移动分组请求。"""
+class WatchlistItemUpdate(CamelModel):
+    """自选股部分更新请求：groupId 移动 / note 备注 / tags 标签；未传字段不动。
 
-    group_id: int
+    note 传 null 或空白 = 清空；tags 传 [] 或 null = 清空。
+    """
+
+    group_id: int | None = None
+    note: str | None = Field(None, max_length=MAX_WATCHLIST_NOTE_LENGTH)
+    tags: list[str] | None = None
+
+    @field_validator("note", mode="before")
+    @classmethod
+    def _strip_note(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip() or None
+        return value
+
+    @field_validator("tags", mode="before")
+    @classmethod
+    def _normalize_tags(cls, value: Any) -> Any:
+        if value is None or not isinstance(value, list):
+            return value
+        return normalize_watchlist_tags(value)

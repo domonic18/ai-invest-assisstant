@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import ARRAY, BigInteger, Boolean, DateTime, ForeignKey, Integer, String
+from sqlalchemy import ARRAY, BigInteger, Boolean, DateTime, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.clock import utc_now
@@ -56,6 +56,11 @@ class UserWatchlist(Base):
     # 市场维度：sh/sz/bj/hk；NULL 为历史行（A 股），展示与回填分发按需兜底解析
     market: Mapped[str | None] = mapped_column(String(4), nullable=True)
     tags: Mapped[list[str] | None] = mapped_column(ARRAY(String(50)), nullable=True)
+    # 备注（#225）：NULL = 无备注；清空时与 note_updated_at 同置 NULL（应用层维护）
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    note_updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     group_id: Mapped[int] = mapped_column(
         BigInteger, ForeignKey("user_watchlist_group.id"), nullable=False
     )

@@ -147,6 +147,8 @@ describe('mappers', () => {
       stockCode: '000001',
       market: 'sz',
       tags: ['金融'],
+      note: '龙头，等待突破',
+      noteUpdatedAt: '2026-12-16T08:30:00Z',
       groupId: 7,
       createdAt: '2024-01-01T00:00:00Z',
     }
@@ -155,6 +157,24 @@ describe('mappers', () => {
     expect(item.groupId).toBe(7)
     expect(item.tags).toEqual(['金融'])
     expect(item.market).toBe('sz')
+    expect(item.note).toBe('龙头，等待突破')
+    expect(item.noteUpdatedAt).toBe('2026-12-16T08:30:00Z')
+  })
+
+  it('maps watchlist item without note and tags', () => {
+    const item = mapWatchlistItem({
+      id: 2,
+      stockCode: '600519',
+      market: null,
+      tags: null,
+      note: null,
+      noteUpdatedAt: null,
+      groupId: 7,
+      createdAt: '2024-01-01T00:00:00Z',
+    })
+    expect(item.tags).toEqual([])
+    expect(item.note).toBeNull()
+    expect(item.noteUpdatedAt).toBeNull()
   })
 
   it('maps chain analysis result', () => {

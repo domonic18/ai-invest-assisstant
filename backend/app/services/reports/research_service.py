@@ -5,12 +5,14 @@ from typing import Any
 
 import structlog
 from pydantic import BaseModel
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.core.prompt_renderer import PromptRenderer
 from app.constants.summary import SUMMARY_TEXT_LIMIT
 from app.core.exceptions import NotFoundError
 from app.core.locking import DEFAULT_LOCK_TTL_SECONDS, redis_lock
+from app.models.file_metadata import FileMetadata
 from app.models.news_document import NewsDocument
 from app.repositories.reports.news_document_repository import NewsDocumentRepository
 from app.schemas.news_document import (
@@ -55,25 +57,56 @@ class ResearchService:
         end_date: date | None = None,
         page: int = 1,
         page_size: int = 20,
+        rating: str | None = None,
+        offset: int | None = None,
     ) -> tuple[list[NewsDocument], int]:
-        """分页查询研报列表。"""
-        offset = (page - 1) * page_size
+        """分页查询研报列表；``offset`` 显式给出时覆盖按 page 推算的偏移。"""
+        resolved_offset = (page - 1) * page_size if offset is None else offset
         return await self.repo.list_paginated(
             doc_type="research",
             stock_code=stock_code,
             q=q,
             broker=broker,
             industry=industry,
+            rating=rating,
             start_date=start_date,
             end_date=end_date,
             order_by=NewsDocument.publish_date.desc().nullslast(),
-            offset=offset,
+            offset=resolved_offset,
             limit=page_size,
         )
 
     async def get_report(self, report_id: int) -> NewsDocument | None:
         """按 ID 查询研报详情。"""
         return await self.repo.get(report_id)
+
+    async def get_cached_summary(self, report: NewsDocument) -> dict[str, Any]:
+        """只读取已缓存的 AI 摘要；未生成返回 not_ready，绝不触发 LLM 生成（MCP 口径）。"""
+        summary = (report.summary or "").strip() or None
+        return {"summary_status": "ready" if summary else "not_ready", "summary": summary}
+
+    async def get_full_text(
+        self, report: NewsDocument, *, max_chars: int
+    ) -> dict[str, Any]:
+        """按 ``extra.file_path`` 取 ``file_metadata.content`` 的截断片段。
+
+        在 SQL 层 ``substr`` 截取，不把数万字的全文拉进进程；无文件或无全文
+        返回 ``status="unavailable"``。
+        """
+        file_path = (report.extra or {}).get("file_path")
+        if not file_path:
+            return _full_text_payload("unavailable", 0, 0, None)
+        stmt = select(
+            func.coalesce(func.length(FileMetadata.content), 0),
+            func.substr(FileMetadata.content, 1, max_chars + 1),
+        ).where(FileMetadata.file_path == file_path)
+        row = (await self.session.execute(stmt)).first()
+        if row is None or not row[1]:
+            return _full_text_payload("unavailable", 0, 0, None)
+        total_chars, head = int(row[0]), str(row[1])
+        content = head[:max_chars]
+        status = "truncated" if total_chars > len(content) else "ok"
+        return _full_text_payload(status, len(content), total_chars, content)
 
     async def list_filters(self) -> dict[str, list[str]]:
         """已采研报的券商/行业去重列表（快筛数据源）。"""
@@ -202,6 +235,12 @@ class ResearchService:
         return _render_summary_markdown(output)
 
 
+def _full_text_payload(
+    status: str, chars: int, total_chars: int, content: str | None
+) -> dict[str, Any]:
+    return {"status": status, "chars": chars, "total_chars": total_chars, "content": content}
+
+
 def _render_summary_markdown(output: ResearchReportSummaryResult) -> str:
     """结构化摘要渲染为统一 Markdown（头部键值 + 小标题分区）。"""
     parts: list[str] = []
@@ -257,6 +296,8 @@ async def list_reports(
     end_date: date | None = None,
     page: int = 1,
     page_size: int = 20,
+    rating: str | None = None,
+    offset: int | None = None,
 ) -> tuple[list[NewsDocument], int]:
     return await ResearchService(session).list_reports(
         stock_code=stock_code,
@@ -267,6 +308,8 @@ async def list_reports(
         end_date=end_date,
         page=page,
         page_size=page_size,
+        rating=rating,
+        offset=offset,
     )
 
 
