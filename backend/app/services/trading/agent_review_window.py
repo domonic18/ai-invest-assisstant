@@ -23,7 +23,6 @@ from app.services.trading.agent_review_periods import (
     REVIEW_PERIODS,
     ReviewPeriod,
     ReviewWindow,
-    period_bounds,
     resolve_custom_window,
     resolve_explicit_window,
     resolve_previous_window,
@@ -102,11 +101,6 @@ class ReviewWindowRequest:
             start_date=start_date,
             end_date=end_date,
         )
-
-
-def resolve_window(period: ReviewPeriod, trade_date: date) -> tuple[date, date]:
-    """按周期解析本期窗口（周期首日 → 基准日），未按交易日历收边。"""
-    return period_bounds(period, trade_date)
 
 
 async def resolve_requested_window(

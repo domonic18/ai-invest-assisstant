@@ -45,7 +45,6 @@ from app.services.trading.agent_review_window import (
     ReviewWindowScope,
     ensure_window_ready,
     resolve_requested_window,
-    resolve_window,
     sync_pending_message,
 )
 
@@ -72,7 +71,6 @@ __all__ = [
     "load_cached",
     "persist_review",
     "resolve_requested_window",
-    "resolve_window",
     "review_prompt_skill_id",
     "sync_pending_message",
 ]

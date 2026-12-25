@@ -10,6 +10,8 @@ Agent 对话路径直调 ``generate_review``（工具内 await，事件回写）
 上一完整周期、``start_date``/``end_date`` 自定义区间（缺 period 时按跨度映射
 报告框架）。派发前解析窗口并预检窗口末日盘后同步是否落库：未就绪直接
 400 引导用户改用上期/历史区间，不把注定失败的任务塞进重试队列。
+派发参数钉住已解析窗口（周期 + 收边后的首末交易日），worker 按显式窗口
+还原同一基准日，跨日派发时不重解析 latest 交易日。
 """
 
 from datetime import date
@@ -17,6 +19,7 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.exceptions import BadRequestError
 from app.models.collector_log import CollectorLog
 from app.services.trading.agent_review_content import REVIEW_SKILL_ID
 from app.services.trading.agent_review_periods import ReviewScope
@@ -51,8 +54,9 @@ async def enqueue_review_generation(
         dispatcher 创建的 pending ``CollectorLog``（含 celery_task_id，供前端轮询）。
 
     Raises:
-        BadRequestError: 周期不在六档词表、区间不成对/倒置、缺少周期与区间，
-            或窗口末日盘后同步尚未落库（``ReviewWindowNotReadyError``）。
+        BadRequestError: 周期不在六档词表、区间不成对/倒置、缺少周期与区间、
+            窗口内没有交易日，或窗口末日盘后同步尚未落库
+            （``ReviewWindowNotReadyError``）。
         NotFoundError: Agent 未注册。
         NonTradingDayError: 显式交易日不是交易日。
     """
@@ -69,16 +73,20 @@ async def enqueue_review_generation(
     )
     agent = await agent_registry.get_agent(session, agent_key)
     window = await agent_review_service.resolve_requested_window(session, request)
+    if window.is_empty:
+        raise BadRequestError(
+            f"{window.requested_start.isoformat()} 至 "
+            f"{window.requested_end.isoformat()} 区间内没有交易日"
+        )
     await agent_review_service.ensure_window_ready(session, agent, window)
 
-    params: dict[str, Any] = {"agent_key": agent_key, "regenerate": regenerate}
-    if period is not None:
-        params["period"] = period
-    if scope != "current":
-        params["scope"] = scope
-    if trade_date is not None:
-        params["trade_date"] = trade_date.isoformat()
-    if start_date is not None and end_date is not None:
-        params["start_date"] = start_date.isoformat()
-        params["end_date"] = end_date.isoformat()
+    # 钉住已解析窗口：下发周期与收边后的首末交易日，worker 按显式窗口还原
+    # 同一基准日与交易日序列，不再重新解析 latest（跨日派发时不漂移）
+    params: dict[str, Any] = {
+        "agent_key": agent_key,
+        "regenerate": regenerate,
+        "period": window.period,
+        "start_date": window.start.isoformat(),
+        "end_date": window.end.isoformat(),
+    }
     return await dispatch_collector_task(session, REVIEW_TASK_NAME, params)
