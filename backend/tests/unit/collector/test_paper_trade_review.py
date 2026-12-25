@@ -374,6 +374,7 @@ class TestPaperTradeReviewCollector:
             result = await _collector().run()
 
         assert result.status == CollectStatus.SUCCESS
+        assert result.items_collected == 1
         assert result.items_stored == 1
         assert result.metadata["agents"]["short-line"]["day"] == {
             "cached": False,
@@ -402,6 +403,7 @@ class TestPaperTradeReviewCollector:
             result = await _collector().run()
 
         assert result.status == CollectStatus.SUCCESS
+        assert result.items_collected == 3
         periods = [c.args[2].period for c in generate.await_args_list]
         assert periods == ["day", "week", "month"]
         agent_meta = result.metadata["agents"]["short-line"]
@@ -471,7 +473,48 @@ class TestPaperTradeReviewCollector:
             result = await _collector().run()
 
         assert result.status == CollectStatus.SUCCESS
+        assert result.items_collected == 1
         assert result.metadata["agents"]["short-line"]["month"] == {"skipped": "正在生成"}
+
+    @pytest.mark.asyncio
+    async def test_primary_locked_is_skipped_not_failed(self) -> None:
+        """并发去重：首周期锁占用记 skipped，整任务 SKIPPED 而非 FAILED。"""
+        patches = _patch_env(
+            generate=AsyncMock(
+                side_effect=PaperTradeReviewLockedError("模拟盘复盘正在生成中")
+            )
+        )
+        with _activate(patches):
+            result = await _collector().run()
+
+        assert result.status == CollectStatus.SKIPPED
+        assert result.errors == []
+        assert result.items_collected == 0
+        assert result.metadata["agents"]["short-line"]["day"] == {
+            "skipped": "模拟盘复盘正在生成中"
+        }
+        assert "正在生成中" in (result.message or "")
+
+    @pytest.mark.asyncio
+    async def test_primary_locked_still_generates_boosted_periods(self) -> None:
+        """首周期锁占用不拖累加发周期：week 正常生成，锁占用记 skipped。"""
+
+        async def _generate(_session, _agent, request, **kwargs):
+            if request.period == "day":
+                raise PaperTradeReviewLockedError("正在生成")
+            return _result(period="week")
+
+        patches = _patch_env(
+            generate=AsyncMock(side_effect=_generate), week_end=True
+        )
+        with _activate(patches):
+            result = await _collector().run()
+
+        assert result.status == CollectStatus.SUCCESS
+        assert result.items_collected == 1
+        agent_meta = result.metadata["agents"]["short-line"]
+        assert agent_meta["day"] == {"skipped": "正在生成"}
+        assert agent_meta["week"] == {"cached": False, "no_target": False}
 
     @pytest.mark.asyncio
     async def test_not_ready_error_propagates_for_retry(self) -> None:

@@ -3,8 +3,9 @@
 daily=每交易日日度 + 周期末加发周度 / 月末加发月度；weekly=仅周期末生成
 周度；monthly=仅月末生成月度——非 due 记跳过明细。单 Agent 异常隔离记入
 明细，聚合成一条 CollectResult：全跳过 → SKIPPED、部分成功 → PARTIAL、
-全失败 → FAILED；当日应生成的 Agent 全部输入未就绪
-（``ReviewInputDataNotReadyError``）不吞掉，交由 Celery 退避重试。
+全失败 → FAILED；锁占用（并发去重）记 skipped 不标失败；当日应生成的
+Agent 全部输入未就绪（``ReviewInputDataNotReadyError``）不吞掉，交由
+Celery 退避重试。
 """
 
 from datetime import date, datetime, timezone
@@ -70,7 +71,8 @@ async def _run_one(
             # 首周期（day/week/month）异常向上传播（未就绪退避重试依赖）；
             # 加发周期失败不拖垮首周期结果，隔离记入 metadata。软超时例外
             # ——必须上抛由 run_collector_task 统一收尾，否则会拖到硬限被
-            # SIGKILL 且 collector_log 停留 running。
+            # SIGKILL 且 collector_log 停留 running。锁占用是并发去重而非
+            # 失败：首周期同样记 skipped，不标 FAILED。
             try:
                 result = await agent_review_service.generate_review(
                     session,
@@ -85,8 +87,6 @@ async def _run_one(
                     "no_target": result.content.no_target_reason is not None,
                 }
             except PaperTradeReviewLockedError as exc:
-                if idx == 0:
-                    raise
                 metadata[period] = {"skipped": str(exc)}
             except Exception as exc:  # noqa: BLE001
                 if idx == 0 or is_soft_timeout(exc):
@@ -147,6 +147,16 @@ async def run_scheduled(source: str, data_type: str, **kwargs: Any) -> CollectRe
                 lines.append(
                     f"{agent.agent_key}: 已执行复盘但无对象（空仓无持仓，已记录）"
                 )
+            skipped_periods = [
+                period
+                for period, v in result.items()
+                if isinstance(v, dict) and "skipped" in v
+            ]
+            if skipped_periods:
+                lines.append(
+                    f"{agent.agent_key}: "
+                    f"{'/'.join(skipped_periods)} 复盘正在生成中，本次跳过"
+                )
         except ReviewInputDataNotReadyError as exc:
             # 不吞掉：应生成的 Agent 全部未就绪时向 Celery 退避重试抛出。
             due += 1
@@ -162,6 +172,13 @@ async def run_scheduled(source: str, data_type: str, **kwargs: Any) -> CollectRe
                 raise
             errors.append(f"{agent.agent_key}: {exc}")
 
+    # 采集条数按周期计：一个 Agent 在周期末可产出 day/week/month 多条
+    collected = sum(
+        1
+        for d in details.values()
+        for v in d.values()
+        if isinstance(v, dict) and "cached" in v
+    )
     # 新落库口径跨周期：任一周期 fresh 生成（非缓存命中）即计入
     stored = sum(
         1
@@ -171,9 +188,15 @@ async def run_scheduled(source: str, data_type: str, **kwargs: Any) -> CollectRe
             for v in d.values()
         )
     )
-    if details and not errors and not_ready == 0:
+    # 全部周期均为锁占用跳过 = 并发去重，不是成功也不是失败
+    all_skipped = bool(details) and all(
+        isinstance(v, dict) and "skipped" in v
+        for d in details.values()
+        for v in d.values()
+    )
+    if collected and not errors and not_ready == 0:
         status = CollectStatus.SUCCESS
-    elif details:
+    elif collected or (details and not all_skipped):
         status = CollectStatus.PARTIAL
     elif errors:
         status = CollectStatus.FAILED
@@ -182,10 +205,12 @@ async def run_scheduled(source: str, data_type: str, **kwargs: Any) -> CollectRe
         raise ReviewInputDataNotReadyError(
             f"全部 {due} 个应生成复盘的交易 Agent 输入未就绪：{detail}"
         )
+    elif not_ready:
+        status = CollectStatus.PARTIAL
     else:
         status = CollectStatus.SKIPPED
 
-    all_cached = bool(details) and stored == 0
+    all_cached = collected > 0 and stored == 0
     message = "；".join(lines) or ("当日已生成（缓存命中）" if all_cached else None)
     return build_result(
         source,
@@ -194,7 +219,7 @@ async def run_scheduled(source: str, data_type: str, **kwargs: Any) -> CollectRe
         status,
         message=message,
         errors=errors,
-        items_collected=len(details),
+        items_collected=collected,
         items_stored=stored,
         metadata={"trade_date": trade_date.isoformat(), "agents": details},
     )
