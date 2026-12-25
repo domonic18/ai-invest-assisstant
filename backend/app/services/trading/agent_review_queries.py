@@ -69,7 +69,7 @@ _COMPARE_NOTE = (
 
 
 def _truncate_window(window: ReviewWindow, trading_days: int) -> ReviewWindow:
-    """保留窗口最近 N 个交易日（等长对齐，§4.5）。"""
+    """保留窗口最近 N 个交易日（等长对齐，§4.5）；区间提示随窗口保留。"""
     days = window.trading_days[-trading_days:]
     return ReviewWindow(
         period=window.period,
@@ -78,6 +78,7 @@ def _truncate_window(window: ReviewWindow, trading_days: int) -> ReviewWindow:
         start=days[0],
         end=days[-1],
         trading_days=days,
+        warning=window.warning,
     )
 
 

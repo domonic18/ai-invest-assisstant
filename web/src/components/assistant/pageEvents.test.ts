@@ -106,6 +106,33 @@ describe('parsePageEvent', () => {
     expect(parsed?.path).toBe('/trading-agent')
   })
 
+  it('parses paper trading review events to the agent review tab', () => {
+    const parsed = parsePageEvent({
+      type: 'paper_trading_review.complete',
+      agent_key: 'short-line',
+      period: 'quarter',
+      trade_date: '2026-09-30',
+      regenerate: false,
+      cached: true,
+    })
+    expect(parsed?.result).toEqual({
+      type: 'paper_trading_review.complete',
+      agentKey: 'short-line',
+      period: 'quarter',
+      tradeDate: '2026-09-30',
+      regenerate: false,
+      cached: true,
+    })
+    expect(parsed?.path).toBe('/trading-agent/short-line?tab=review')
+
+    const noAgent = parsePageEvent({
+      type: 'paper_trading_review.complete',
+      period: 'day',
+      trade_date: '2026-09-30',
+    })
+    expect(noAgent?.path).toBe('/trading-agent')
+  })
+
   it('event types are unique and every definition declares a path', () => {
     const types = PAGE_EVENT_DEFINITIONS.map((d) => d.eventType)
     expect(new Set(types).size).toBe(types.length)

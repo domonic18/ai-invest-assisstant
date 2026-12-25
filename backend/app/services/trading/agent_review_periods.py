@@ -5,7 +5,7 @@
 ``resolve_custom_window`` 按 ``market_trade_calendar`` 权威日历把窗口收边到交易日，
 日历未覆盖时按工作日近似（与 ``trade_calendar_service.is_trading_day`` 兜底口径一致）。
 
-日/周/月窗口语义与原 ``agent_review_service.resolve_window`` 完全一致，新增
+日/周/月窗口语义与原服务内联实现完全一致，新增
 季/半年/年三档。窗口只描述复盘内容维度，触发时机由调用方决定
 （docs/requirement/09-multi-period-review-requirement.md §4.1/§4.3）。
 """
@@ -87,20 +87,12 @@ class ReviewWindow:
     def trading_day_count(self) -> int:
         return len(self.trading_days)
 
-    @property
-    def trimmed(self) -> bool:
-        """请求区间是否因非交易日被收边（报告需标注实际起止）。"""
-        return bool(self.trading_days) and (
-            self.start > self.requested_start or self.end < self.requested_end
-        )
-
 
 @dataclass(frozen=True)
 class CustomRangeMapping:
     """自定义区间 → 报告框架的映射结果（§4.3）。"""
 
     period: ReviewPeriod
-    span_days: int
     warning: str | None = None
 
 
@@ -153,7 +145,6 @@ def map_custom_range(start: date, end: date) -> CustomRangeMapping:
     """
     if end < start:
         raise ValueError(f"区间结束日 {end.isoformat()} 早于开始日 {start.isoformat()}")
-    span_days = (end - start).days + 1
     if end < _add_months(start, 1):
         period: ReviewPeriod = "week"
         warning = None
@@ -169,7 +160,7 @@ def map_custom_range(start: date, end: date) -> CustomRangeMapping:
     else:
         period = "year"
         warning = CUSTOM_RANGE_TOO_LONG
-    return CustomRangeMapping(period=period, span_days=span_days, warning=warning)
+    return CustomRangeMapping(period=period, warning=warning)
 
 
 def _weekdays(start: date, end: date) -> list[date]:
@@ -268,9 +259,11 @@ async def resolve_explicit_window(
 
     与 ``resolve_custom_window`` 的区别只在于周期来源——后者按跨度自动映射
     （§4.3），本函数保留框架，用于「上期」或前端已选定档位的精确窗口。
+    区间跨度超过 12 个月时同样附 :data:`CUSTOM_RANGE_TOO_LONG` 提示。
     """
     days = await list_trading_days(session, start, end)
-    return _build_window(period, start, end, days)
+    warning = CUSTOM_RANGE_TOO_LONG if end > _add_months(start, 12) else None
+    return _build_window(period, start, end, days, warning=warning)
 
 
 async def is_last_trading_day_of_week(session: AsyncSession, day: date) -> bool:

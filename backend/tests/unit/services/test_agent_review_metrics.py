@@ -81,6 +81,11 @@ class TestMaxDrawdown:
     def test_empty_series(self) -> None:
         assert max_drawdown_pct([]) is None
 
+    def test_non_positive_peak_is_undefined(self) -> None:
+        """峰值 ≤0 时回撤无定义（与 docstring 一致返回 None，而非 0.0）。"""
+        assert max_drawdown_pct([_D("0"), _D("-5")]) is None
+        assert max_drawdown_pct([_D("-10"), _D("-20")]) is None
+
 
 @pytest.mark.unit
 class TestAnnualizedReturn:
@@ -253,7 +258,7 @@ class TestBuildMetrics:
         assert result.end_value == 1100.0
         assert result.return_pct == 10.0
         assert result.max_drawdown_pct == 0.99
-        assert result.annualized_return_pct is not None
+        assert result.annualized_return_pct == annualized_return_pct(10.0, 3)
         assert result.sell_count == 1
         assert result.win_rate_pct == 100.0
         # 成交额 1000 + 1200；日均调整净值 1027.5
@@ -303,6 +308,23 @@ class TestBuildMetrics:
         assert result.return_pct == 10.0
         assert any("自 2026-07-14 起覆盖" in note for note in result.notes)
         assert any("实际覆盖 2 个交易日" in note for note in result.notes)
+
+    def test_partial_coverage_annualizes_over_covered_days(self) -> None:
+        """年化分母取实际覆盖交易日数（2 天），而非整窗交易日数（3 天）。"""
+        result = build_metrics(
+            _window(),
+            nav_values=[
+                (date(2026, 7, 14), _D("1000")),
+                (date(2026, 7, 15), _D("1100")),
+            ],
+            executions=[],
+            plans=[],
+            benchmark_values=[],
+        )
+
+        assert result.trading_days == 3
+        assert result.annualized_return_pct == annualized_return_pct(10.0, 2)
+        assert result.annualized_return_pct != annualized_return_pct(10.0, 3)
 
     def test_window_warning_surfaces_in_notes(self) -> None:
         """自定义区间 >12 月的提示随指标 notes 下发前端。"""

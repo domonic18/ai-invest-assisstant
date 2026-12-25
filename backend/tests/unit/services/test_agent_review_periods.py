@@ -114,7 +114,6 @@ class TestMapCustomRange:
     def test_short_range_uses_week_framework(self) -> None:
         mapping = map_custom_range(date(2026, 9, 1), date(2026, 9, 20))
         assert mapping.period == "week"
-        assert mapping.span_days == 20
         assert mapping.warning is None
 
     def test_one_to_three_months_uses_month_framework(self) -> None:
@@ -201,10 +200,9 @@ class TestResolveReviewWindow:
         assert window.start == date(2026, 7, 1)
         assert window.end == _TRADE_DATE
         assert window.trading_day_count == 3
-        assert window.trimmed is False
 
     @pytest.mark.asyncio
-    async def test_month_window_marks_trimmed_when_start_is_weekend(
+    async def test_month_window_trims_weekend_start(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         async def fake_days(session, start, end):  # type: ignore[no-untyped-def]
@@ -215,7 +213,6 @@ class TestResolveReviewWindow:
 
         assert window.requested_start == date(2026, 8, 1)
         assert window.start == date(2026, 8, 3)
-        assert window.trimmed is True
 
 
 @pytest.mark.unit
@@ -325,6 +322,22 @@ class TestResolveExplicitWindow:
         assert window.start == date(2026, 6, 1)
         assert window.end == date(2026, 6, 30)
         assert window.warning is None
+
+    @pytest.mark.asyncio
+    async def test_warns_when_range_exceeds_twelve_months(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """显式框架同样保留 >12 月区间提示（pin 后的派发按显式窗口还原）。"""
+        async def fake_days(session, start, end):  # type: ignore[no-untyped-def]
+            return [date(2025, 1, 2), date(2026, 7, 15)]
+
+        monkeypatch.setattr(periods, "list_trading_days", fake_days)
+        window = await periods.resolve_explicit_window(
+            AsyncMock(), "year", date(2025, 1, 1), date(2026, 7, 15)
+        )
+
+        assert window.period == "year"
+        assert window.warning == CUSTOM_RANGE_TOO_LONG
 
     @pytest.mark.asyncio
     async def test_empty_range_returns_empty_window(

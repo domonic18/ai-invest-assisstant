@@ -7,7 +7,7 @@ from pydantic import Field
 
 from app.schemas.base import CamelModel
 from app.schemas.skill import SkillFile
-from app.services.trading.agent_review_periods import ReviewScope
+from app.services.trading.agent_review_periods import ReviewPeriod, ReviewScope
 
 
 class PaperTradeCashInfo(CamelModel):
@@ -547,7 +547,7 @@ class TradingAgentReviewGenerateRequest(CamelModel):
     框架，提供时沿用该框架）。周期与区间至少提供其一。
     """
 
-    period: Literal["day", "week", "month", "quarter", "half_year", "year"] | None = None
+    period: ReviewPeriod | None = None
     trade_date: date | None = None
     scope: ReviewScope = "current"
     start_date: date | None = None
@@ -558,7 +558,7 @@ class TradingAgentReviewGenerateRequest(CamelModel):
 class TradingReviewCompareWindow(CamelModel):
     """对比视图的单侧窗口（与生成/读取同口径：周期、上期、显式区间）。"""
 
-    period: Literal["day", "week", "month", "quarter", "half_year", "year"] | None = None
+    period: ReviewPeriod | None = None
     trade_date: date | None = None
     scope: ReviewScope = "current"
     start_date: date | None = None

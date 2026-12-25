@@ -19,10 +19,7 @@ from app.services.trading import (
 )
 from app.services.trading.agent_review_content import PaperTradeReviewContent
 from app.services.trading.agent_review_periods import ReviewWindow
-from app.services.trading.agent_review_service import (
-    PaperTradeReviewLockedError,
-    resolve_window,
-)
+from app.services.trading.agent_review_service import PaperTradeReviewLockedError
 from app.services.trading.agent_review_window import ReviewWindowRequest
 from app.services.trading.errors import AgentAccountNotDesignatedError
 
@@ -123,18 +120,6 @@ def _content_dict(period: str = "day") -> dict:
 
 def _content() -> PaperTradeReviewContent:
     return PaperTradeReviewContent.model_validate(_content_dict())
-
-
-@pytest.mark.unit
-class TestResolveWindow:
-    def test_day_window_is_single_day(self) -> None:
-        assert resolve_window("day", _TRADE_DATE) == (_TRADE_DATE, _TRADE_DATE)
-
-    def test_week_window_anchors_monday(self) -> None:
-        assert resolve_window("week", _TRADE_DATE) == (date(2026, 7, 13), _TRADE_DATE)
-
-    def test_month_window_starts_day_one(self) -> None:
-        assert resolve_window("month", _TRADE_DATE) == (date(2026, 7, 1), _TRADE_DATE)
 
 
 @pytest.mark.unit
@@ -486,6 +471,34 @@ class TestCompareReviews:
                 window_a=agent_review_service.ReviewWindowRequest(period="week"),
                 window_b=agent_review_service.ReviewWindowRequest(period="week"),
             )
+
+
+@pytest.mark.unit
+class TestTruncateWindow:
+    def test_keeps_recent_days_and_warning(self) -> None:
+        from app.services.trading.agent_review_queries import _truncate_window
+
+        window = ReviewWindow(
+            period="year",
+            requested_start=date(2026, 1, 1),
+            requested_end=date(2026, 7, 15),
+            start=date(2026, 1, 2),
+            end=date(2026, 7, 15),
+            trading_days=(
+                date(2026, 7, 13),
+                date(2026, 7, 14),
+                date(2026, 7, 15),
+            ),
+            warning="自定义区间跨度超过 12 个月，建议使用年档查看完整年度复盘",
+        )
+
+        truncated = _truncate_window(window, 2)
+
+        assert truncated.trading_days == (date(2026, 7, 14), date(2026, 7, 15))
+        assert truncated.start == date(2026, 7, 14)
+        assert truncated.end == date(2026, 7, 15)
+        assert truncated.period == "year"
+        assert truncated.warning == window.warning
 
 
 @pytest.mark.unit

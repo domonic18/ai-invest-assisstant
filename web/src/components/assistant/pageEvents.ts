@@ -148,7 +148,10 @@ export const PAGE_EVENT_DEFINITIONS: readonly PageEventDefinition[] = [
   {
     eventType: PAGE_EVENT_TYPES.paperTradingReview,
     actionLabel: '查看复盘结果',
-    path: () => '/trading-agent',
+    path: (r: PaperTradingReviewResult) =>
+      r.agentKey
+        ? `/trading-agent/${encodeURIComponent(r.agentKey)}?tab=review`
+        : '/trading-agent',
     parse: (e): PaperTradingReviewResult => ({
       type: PAGE_EVENT_TYPES.paperTradingReview,
       agentKey: String(e.agent_key ?? ''),
