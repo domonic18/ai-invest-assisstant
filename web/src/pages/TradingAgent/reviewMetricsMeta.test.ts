@@ -68,4 +68,18 @@ describe('reviewMetricsMeta', () => {
     expect(formatMetricValue(drawdownRow, drawdownRow.pick(metrics()))).toBe('-3.20%')
     expect(formatMetricValue(ratioRow, ratioRow.pick(metrics()))).toBe('1.80')
   })
+
+  it('比率类指标（胜率/换手率/执行偏差）不加正号', () => {
+    const byKey = new Map(REVIEW_METRIC_ROWS.map((row) => [row.key, row]))
+    const winRateRow = byKey.get('winRatePct')!
+    const turnoverRow = byKey.get('turnoverRatePct')!
+    const deviationRow = byKey.get('executionDeviationPct')!
+
+    expect(formatMetricValue(winRateRow, winRateRow.pick(metrics()))).toBe('60.00%')
+    expect(formatMetricValue(turnoverRow, turnoverRow.pick(metrics()))).toBe('120.00%')
+    expect(formatMetricValue(deviationRow, deviationRow.pick(metrics()))).toBe('-1.50%')
+    expect(
+      formatMetricValue(deviationRow, deviationRow.pick(metrics({ executionDeviationPct: 3.2 }))),
+    ).toBe('3.20%')
+  })
 })

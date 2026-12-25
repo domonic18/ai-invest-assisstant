@@ -7,6 +7,11 @@ import { changeHex, fallHex, formatNumber, formatPercent } from '@/utils/formatt
 /** 着色口径：change=涨跌正负着色；drawdown=固定回撤色；plain=中性。 */
 export type ReviewMetricTone = 'change' | 'drawdown' | 'plain'
 
+/** 比率类百分比（占比口径）：不带正负号，区别于涨跌类的带符号 formatPercent。 */
+function formatRatioPercent(value: number): string {
+  return `${formatNumber(value)}%`
+}
+
 export interface ReviewMetricRow {
   key: string
   label: string
@@ -60,7 +65,7 @@ export const REVIEW_METRIC_ROWS: readonly ReviewMetricRow[] = [
     key: 'winRatePct',
     label: '胜率',
     pick: (m) => m.winRatePct,
-    format: formatPercent,
+    format: formatRatioPercent,
     tone: 'plain',
   },
   {
@@ -74,14 +79,14 @@ export const REVIEW_METRIC_ROWS: readonly ReviewMetricRow[] = [
     key: 'turnoverRatePct',
     label: '换手率',
     pick: (m) => m.turnoverRatePct,
-    format: formatPercent,
+    format: formatRatioPercent,
     tone: 'plain',
   },
   {
     key: 'executionDeviationPct',
     label: '执行偏差',
     pick: (m) => m.executionDeviationPct,
-    format: formatPercent,
+    format: formatRatioPercent,
     tone: 'plain',
   },
 ]

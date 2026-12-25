@@ -47,7 +47,7 @@ def max_drawdown_pct(values: Sequence[Decimal]) -> float | None:
             drawdown = (peak - value) / peak * 100
             if drawdown > worst:
                 worst = drawdown
-    if peak is None:
+    if peak is None or peak <= 0:
         return None
     return round(float(worst), 2)
 
@@ -270,6 +270,18 @@ def build_metrics(
     if benchmark_return is None:
         notes.append("沪深300 基准行情缺失，超额收益不可计算")
 
+    # 年化分母取实际覆盖的交易日数：账户历史不足整窗时，收益只覆盖
+    # covered_start→covered_end，按整窗交易日年化会被低估（年中建仓请求年报）
+    covered_trading_days = (
+        sum(
+            1
+            for day in window.trading_days
+            if covered_start <= day <= covered_end
+        )
+        if covered_start is not None and covered_end is not None
+        else 0
+    )
+
     return ReviewMetrics(
         period=window.period,
         start_date=start,
@@ -281,7 +293,7 @@ def build_metrics(
         end_value=_round_money(end_value),
         return_pct=return_pct,
         annualized_return_pct=annualized_return_pct(
-            return_pct, window.trading_day_count
+            return_pct, covered_trading_days
         ),
         max_drawdown_pct=max_drawdown_pct(drawdown_series),
         sell_count=len(trades),
