@@ -195,12 +195,7 @@ export interface ApiTradingAgentReview {
 }
 
 /** 按需生成复盘请求（三形态：period 本期 / +scope=previous 上期 / 显式区间）。 */
-export interface TradingAgentReviewGenerateRequest {
-  period?: TradingReviewPeriod | null
-  tradeDate?: string
-  scope?: TradingReviewScope
-  startDate?: string
-  endDate?: string
+export interface TradingAgentReviewGenerateRequest extends TradingAgentReviewWindow {
   /** true = 已有缓存也重新生成。 */
   regenerate?: boolean
 }
@@ -213,13 +208,7 @@ export interface TradingAgentReviewGenerateResponse {
 }
 
 /** 对比视图的单侧窗口（与读取/生成同口径）。 */
-export interface TradingAgentReviewCompareWindow {
-  period?: TradingReviewPeriod | null
-  tradeDate?: string
-  scope?: TradingReviewScope
-  startDate?: string
-  endDate?: string
-}
+export type TradingAgentReviewCompareWindow = TradingAgentReviewWindow
 
 /** 跨窗口指标对比请求（任意两个已生成窗口）。 */
 export interface TradingAgentReviewCompareRequest {
