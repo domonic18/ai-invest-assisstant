@@ -135,7 +135,7 @@ PyMuPDF 逐页文本层抽取（有效字符数过低页显式计入 process_met
 
 ### 7.1 嵌入物化（任务 `kb-index`，5 分钟心跳）
 
-扫三类脏行批量推进（单轮上限 + embedding 批量 64/请求）：`point(status=published, dirty)` → `embedding = embed(search_text)`；`segment(dirty)` → `embedding = embed(text)`；`image(describe done, dirty)` → `embedding = embed(search_text)`；写入与清脏同事务。`kb_source.enabled=false` 或素材未 done 的不物化。embedding 客户端不经 langchain，批量调用后按响应 `usage` 自行 `usage_writer.enqueue` 记账（feature=kb_embed，detail 带 source_id/media_id）。全量重嵌（admin 触发或模型切换）：`force_rebuild` 全量置脏后一轮消化；行级覆写，重嵌期间旧向量仍可查——无别名/版本/对账机制。
+扫三类脏行批量推进（单轮上限 + embedding 批量 64/请求）：`point(status=published, dirty)` → `embedding = embed(search_text)`；`segment(dirty)` → `embedding = embed(text)`；`image(describe done, dirty)` → `embedding = embed(search_text)`；写入与清脏同事务。增量轮三类脏行均为空时直接返回（不解析模型、不探测维度，空闲轮不出网）。`kb_source.enabled=false` 或素材未 done 的不物化。embedding 客户端不经 langchain，批量调用后按响应 `usage` 自行 `usage_writer.enqueue` 记账（feature=kb_embed，detail 带 source_id/media_id）。全量重嵌（admin 触发或模型切换）：`force_rebuild` 全量置脏后一轮消化；行级覆写，重嵌期间旧向量仍可查——无别名/版本/对账机制。
 
 ### 7.2 检索服务（P95 < 500ms 预算主要花在 query embedding）
 

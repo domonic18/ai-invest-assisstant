@@ -1,8 +1,15 @@
-"""运营健康快照服务单元测试（市场时段 + 纯判定函数）。"""
+"""运营健康快照服务单元测试（市场时段 + 纯判定函数 + 连败任务跳过原因取数）。"""
+
+import asyncio
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from sqlalchemy.dialects import postgresql
 
 from app.services.admin.ops_health_service import (
+    OpsHealthSnapshotService,
     judge_db,
     judge_freshness_lag,
     judge_queue,
@@ -75,12 +82,14 @@ class TestJudgeFreshnessLag:
 
 class TestJudgeSourceFailures:
     @staticmethod
-    def _task(failures: int) -> dict:
+    def _task(failures: int, *, last_status: str = "failed", **extra: str) -> dict:
         return {
             "task_name": "index-minute",
             "source": "sina",
             "consecutive_failures": failures,
+            "last_status": last_status,
             "last_error": "connection reset",
+            **extra,
         }
 
     def test_below_threshold_no_problem(self) -> None:
@@ -95,6 +104,164 @@ class TestJudgeSourceFailures:
         assert warning[0].kind == "source_consecutive_failures"
         assert "index-minute(sina)" == warning[0].target
         assert "connection reset" == warning[0].evidence
+
+    def test_skipped_streak_is_warning_with_reason(self) -> None:
+        """连败残留 + 最近一次跳过：不判 critical，跳过原因随 evidence 带出。"""
+        task = self._task(
+            2243, last_status="skipped", skip_reason="没有待物化变更（三类脏行均为空）"
+        )
+
+        problems = judge_source_failures([task])
+
+        assert len(problems) == 1
+        assert problems[0].severity == "warning"
+        assert problems[0].kind == "source_skipped_after_failures"
+        assert problems[0].domain == "freshness"
+        assert "2243" in problems[0].summary
+        assert "没有待物化变更（三类脏行均为空）" in (problems[0].evidence or "")
+
+    def test_skipped_streak_without_reason_is_warning(self) -> None:
+        problems = judge_source_failures([self._task(3, last_status="skipped")])
+
+        assert problems[0].severity == "warning"
+        assert "未知" in (problems[0].evidence or "")
+
+    def test_skipped_streak_below_threshold_no_problem(self) -> None:
+        assert judge_source_failures([self._task(1, last_status="skipped")]) == []
+
+    def test_failed_task_stays_critical(self) -> None:
+        problems = judge_source_failures([self._task(3, last_status="failed")])
+
+        assert problems[0].severity == "critical"
+        assert problems[0].kind == "source_consecutive_failures"
+
+
+class TestGatherCollectorTasksSkipReason:
+    """取数阶段：跳过原因只挂到最近一次为 skipped 的连败任务上，按任务类型查日志。"""
+
+    @staticmethod
+    def _task_row(name: str, task_type: str, *, failures: int, last_status: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            task_name=name,
+            task_type=task_type,
+            source="internal",
+            consecutive_failures=failures,
+            last_status=last_status,
+            last_run_at=None,
+            last_success_at=None,
+            last_error=None,
+        )
+
+    @staticmethod
+    def _tasks_result(rows: list[SimpleNamespace]) -> MagicMock:
+        result = MagicMock()
+        result.scalars.return_value.all.return_value = rows
+        return result
+
+    @staticmethod
+    def _session(*results: Any) -> MagicMock:
+        session = MagicMock()
+        session.execute = AsyncMock(side_effect=list(results))
+        session.rollback = AsyncMock()
+        return session
+
+    @staticmethod
+    def _gather(session: MagicMock) -> list[dict[str, Any]]:
+        gathered = asyncio.run(OpsHealthSnapshotService(session)._gather_collector_tasks())
+        return gathered["offenders"]
+
+    def test_skip_reason_attached_only_to_skipped_offenders(self) -> None:
+        session = self._session(
+            self._tasks_result(
+                [
+                    self._task_row(
+                        "kb_index_scan", "kb-index", failures=2243, last_status="skipped"
+                    ),
+                    self._task_row(
+                        "eastmoney_hk_stock_list",
+                        "hk-stock-list",
+                        failures=30,
+                        last_status="failed",
+                    ),
+                    self._task_row("sina_quote", "quote", failures=0, last_status="skipped"),
+                ]
+            ),
+            MagicMock(
+                all=MagicMock(return_value=[("kb-index", "没有待物化变更（三类脏行均为空）")])
+            ),
+        )
+
+        by_name = {task["task_name"]: task for task in self._gather(session)}
+
+        assert list(by_name) == ["kb_index_scan", "eastmoney_hk_stock_list"]
+        assert by_name["kb_index_scan"]["skip_reason"] == "没有待物化变更（三类脏行均为空）"
+        assert "skip_reason" not in by_name["eastmoney_hk_stock_list"]
+
+    def test_skip_reason_query_targets_skipped_logs_of_skipped_types(self) -> None:
+        session = self._session(
+            self._tasks_result(
+                [
+                    self._task_row(
+                        "kb_index_scan", "kb-index", failures=2243, last_status="skipped"
+                    ),
+                    self._task_row("news_topic", "news-topic", failures=2, last_status="skipped"),
+                    self._task_row(
+                        "eastmoney_hk_stock_list",
+                        "hk-stock-list",
+                        failures=30,
+                        last_status="failed",
+                    ),
+                ]
+            ),
+            MagicMock(all=MagicMock(return_value=[])),
+        )
+
+        self._gather(session)
+
+        stmt = session.execute.await_args_list[1].args[0]
+        sql = " ".join(
+            str(
+                stmt.compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True})
+            ).split()
+        )
+        assert "SELECT DISTINCT ON (collector_log.task_name)" in sql
+        assert "WHERE collector_log.task_name IN ('kb-index', 'news-topic')" in sql
+        assert "collector_log.status = 'skipped'" in sql
+        assert "ORDER BY collector_log.task_name, collector_log.started_at DESC" in sql
+
+    def test_no_skip_reason_query_without_skipped_offenders(self) -> None:
+        session = self._session(
+            self._tasks_result(
+                [
+                    self._task_row(
+                        "eastmoney_hk_stock_list",
+                        "hk-stock-list",
+                        failures=30,
+                        last_status="failed",
+                    )
+                ]
+            )
+        )
+
+        offenders = self._gather(session)
+
+        assert [task["task_name"] for task in offenders] == ["eastmoney_hk_stock_list"]
+        session.execute.assert_awaited_once()
+
+    def test_skip_reason_lookup_failure_only_drops_reason(self) -> None:
+        """原因取数失败：连败清单照常返回，并回滚会话让后续取数能继续。"""
+        session = self._session(
+            self._tasks_result(
+                [self._task_row("kb_index_scan", "kb-index", failures=2243, last_status="skipped")]
+            ),
+            RuntimeError("boom"),
+        )
+
+        offenders = self._gather(session)
+
+        assert [task["task_name"] for task in offenders] == ["kb_index_scan"]
+        assert "skip_reason" not in offenders[0]
+        session.rollback.assert_awaited_once()
 
 
 class TestJudgeDb:

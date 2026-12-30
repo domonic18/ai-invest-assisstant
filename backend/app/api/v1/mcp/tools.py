@@ -1029,7 +1029,13 @@ async def get_health_snapshot() -> dict[str, Any]:
     返回 freshness / db / queue 三域事实与 ``problems[]`` 问题清单
     （severity: critical/warning；problems 为空表示当前无超阈项）。
     ``market_session`` 为 A 股时段（closed 时段盘中新鲜度阈值自动豁免）；
-    采集源连败 ≥2 warning / ≥3 critical。供巡检与按需排障使用。
+    采集源连败 ≥2 warning / ≥3 critical。连败计数含自动重试：一轮调度失败
+    会记 3~4 次（heavy 队列 3，其余 4），所以一轮失败即 critical；对应的
+    调度次数约为其 1/3~1/4，每次 +3~4 只代表新增一轮失败，不代表恶化加速。
+    最近一次调度为 skipped 的连败任务一律 warning
+    （kind=source_skipped_after_failures），evidence 带跳过原因：
+    非交易日/无待处理数据等良性跳过无需处置，模型未配置等配置类跳过需处理。
+    供巡检与按需排障使用。
     """
     _require_scope(API_KEY_SCOPE_HEALTH_READ)
 
