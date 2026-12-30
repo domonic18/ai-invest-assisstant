@@ -5,7 +5,8 @@ PG 是唯一存储，检索面同库内嵌（无投影层）：本服务把三�
 ``search_text`` 生成列同式）批量嵌入并写回行内 ``embedding halfvec`` 列，
 写入与清脏同事务。
 
-- **增量**（默认，*/5 cron）：单轮各类限量一批，余量下轮续跑；不可见行
+- **增量**（默认，*/5 cron）：三类脏行均为空时直接返回（不解析模型、不探测
+  维度，空闲轮不出网）；否则单轮各类限量一批，余量下轮续跑；不可见行
   （rejected/未发布点、排除图片、软删/未 done 素材、停用源）向量置 NULL——
   检索可见性由行状态与检索过滤共同保证，无投影同步与 tombstone；
 - **全量重嵌**（``force_rebuild``，后台手动触发或模型切换）：三表全量置脏后
@@ -60,11 +61,23 @@ class _KindSpec(NamedTuple):
 async def run_index(
     session: AsyncSession, *, force_rebuild: bool = False
 ) -> dict[str, Any]:
-    """执行一轮嵌入物化（增量或全量重嵌），返回统计（spider 据此判态）。"""
+    """执行一轮嵌入物化（增量或全量重嵌），返回统计（spider 据此判态）。
+
+    增量轮三类脏行均为空时直接返回，不解析模型也不探测维度。
+    """
     async with redis_lock(KB_INDEX_LOCK_KEY, ttl=3600, blocking=False) as ok:
         if not ok:
             logger.info("kb_index_skipped_busy")
             return {"skippedBusy": 1}
+        phase = "rebuild" if force_rebuild else "incremental"
+        stats: dict[str, Any] = {"phase": phase}
+        if not force_rebuild:
+            # 空闲短路须先于模型解析与维度探测：无脏行的增量轮不出网
+            dirty = await _dirty_counts(session)
+            stats.update(dirty)
+            if not any(dirty.values()):
+                logger.info("kb_index_skipped_idle", **stats)
+                return stats
         try:
             embed = await build_embedding_client(session)
         except UnprocessableEntityError:
@@ -82,14 +95,12 @@ async def run_index(
                 "expectedDims": KB_EMBEDDING_DIMS,
                 "actualDims": dims,
             }
-        phase = "rebuild" if force_rebuild else "incremental"
-        stats: dict[str, Any] = {"phase": phase}
         if force_rebuild:
             for model in (KbKnowledgePoint, KbTranscriptSegment, KbImageAsset):
                 await session.execute(update(model).values(embedding_dirty=True))
             await session.commit()
             stats["forceRebuild"] = 1
-        stats.update(await _dirty_counts(session))
+            stats.update(await _dirty_counts(session))
         failed: list[str] = []
         for spec in (_POINT_SPEC, _SEGMENT_SPEC, _IMAGE_SPEC):
             try:

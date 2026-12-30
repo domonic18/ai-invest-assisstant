@@ -4,7 +4,9 @@
 事实并产出 ``problems[]``，阈值口径与 ops-assistant ``thresholds.md`` 对齐：
 
 - freshness：盘中数据滞后 ≥3min🟡 / ≥10min🔴；采集源连败 ≥2🟡 / ≥3🔴
-  （连败计数由 collector 连败跟踪维护，与是否盘中无关）
+  （连败计数由 collector 连败跟踪维护，与是否盘中无关；含自动重试，一轮
+  调度失败记 3~4 次）；最近一次调度为 skipped 的连败残留一律🟡 并带出
+  跳过原因（计数在跳过时保持原值）
 - db：PG 连接占用 >80%🟡 / >95%🔴；应用连接池溢出使用🟡
 - queue：broker 不可达🔴、期望 worker 掉线🔴、24h 失败任务 ≥10🟡 / ≥50🔴
 
@@ -16,6 +18,7 @@
 
 import asyncio
 import json
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, cast
@@ -59,6 +62,7 @@ FAILED_24H_CRITICAL = 50
 QUEUE_NAMES = ("collector.realtime", "collector.batch", "collector.heavy")
 INDEX_SPOT_KEY = "market:index_spot"
 ERROR_TEXT_MAX = 200
+TASK_STATUS_SKIPPED = "skipped"
 
 # 各市场时段做新鲜度判定的目标子集：break 分时暂停正常，closed 一律豁免
 _SESSION_FRESHNESS_TARGETS: dict[str, tuple[str, ...]] = {
@@ -173,7 +177,12 @@ def judge_freshness_lag(
 
 
 def judge_source_failures(tasks: list[dict[str, Any]]) -> list[HealthProblem]:
-    """采集源连败判定（≥2🟡 / ≥3🔴，与市场时段无关）。"""
+    """采集源连败判定（≥2🟡 / ≥3🔴，与市场时段无关）。
+
+    最近一次调度为 skipped 时一律🟡：连败计数在跳过时保持原值，按🔴上报会让
+    故障早已停止复现的任务永久挂顶。跳过原因随 evidence 带出，调用方据此区分
+    良性跳过（非交易日/无待处理数据）与配置类跳过（模型未配置/无可用渠道）。
+    """
     problems: list[HealthProblem] = []
     for task in tasks:
         failures = task["consecutive_failures"]
@@ -183,12 +192,31 @@ def judge_source_failures(tasks: list[dict[str, Any]]) -> list[HealthProblem]:
             severity = "warning"
         else:
             continue
+        target = f"{task['task_name']}({task['source']})"
+        if task.get("last_status") == TASK_STATUS_SKIPPED:
+            problems.append(
+                HealthProblem(
+                    domain="freshness",
+                    kind="source_skipped_after_failures",
+                    severity="warning",
+                    target=target,
+                    summary=f"此前连续失败 {failures} 次，最近一次调度已跳过",
+                    evidence=(
+                        f"跳过原因：{task.get('skip_reason') or '未知（未取到最近一条跳过日志）'}"
+                    ),
+                    suggest=(
+                        "非交易日/无待处理数据等良性跳过可忽略，下一轮真实运行后计数自然更新；"
+                        "模型未配置/无可用渠道等配置类跳过需处理"
+                    ),
+                )
+            )
+            continue
         problems.append(
             HealthProblem(
                 domain="freshness",
                 kind="source_consecutive_failures",
                 severity=severity,
-                target=f"{task['task_name']}({task['source']})",
+                target=target,
                 summary=f"采集源连续失败 {failures} 次",
                 evidence=task.get("last_error"),
                 suggest="确认备用渠道是否自动接管（collector_channel_data_type 优先级），必要时人工补跑",
@@ -428,6 +456,8 @@ class OpsHealthSnapshotService:
             logger.warning("health_snapshot_tasks_failed", error=str(exc))
             return {"offenders": [], "error": str(exc)}
         offenders: list[dict[str, Any]] = []
+        # 实例名 → 任务类型：跳过原因按任务类型查 collector_log
+        skipped_types: dict[str, str] = {}
         for row in rows:
             if row.consecutive_failures < SOURCE_FAIL_WARNING:
                 continue
@@ -448,8 +478,47 @@ class OpsHealthSnapshotService:
                     "last_error": (row.last_error or "")[:ERROR_TEXT_MAX] or None,
                 }
             )
+            if row.last_status == TASK_STATUS_SKIPPED:
+                skipped_types[row.task_name] = row.task_type
         offenders.sort(key=lambda t: -t["consecutive_failures"])
+        if skipped_types:
+            reasons = await self._latest_skip_reasons(
+                sorted(set(skipped_types.values()))
+            )
+            for task in offenders:
+                reason = reasons.get(skipped_types.get(task["task_name"], ""))
+                if reason:
+                    task["skip_reason"] = reason
         return {"offenders": offenders}
+
+    async def _latest_skip_reasons(self, task_types: Iterable[str]) -> dict[str, str]:
+        """按任务类型取最近一条 skipped 日志的 message（即跳过原因）。
+
+        ``collector_log.task_name`` 存的是任务类型键，同类型多实例时取到的是该类型
+        最近一次跳过的原因。取数失败只丢原因，不影响连败判定。
+        """
+        try:
+            rows = (
+                await self._session.execute(
+                    select(CollectorLog.task_name, CollectorLog.message)
+                    .where(
+                        CollectorLog.task_name.in_(task_types),
+                        CollectorLog.status == TASK_STATUS_SKIPPED,
+                    )
+                    .distinct(CollectorLog.task_name)
+                    .order_by(CollectorLog.task_name, CollectorLog.started_at.desc())
+                )
+            ).all()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("health_snapshot_skip_reasons_failed", error=str(exc))
+            # 出错语句会让 PG 事务进入 aborted 态，回滚后同一会话的后续取数才能继续
+            await self._session.rollback()
+            return {}
+        return {
+            task_type: message[:ERROR_TEXT_MAX]
+            for task_type, message in rows
+            if message
+        }
 
     async def _gather_db(self) -> dict[str, Any]:
         pool = cast(QueuePool, engine.pool)

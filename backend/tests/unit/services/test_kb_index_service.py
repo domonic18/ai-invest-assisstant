@@ -1,4 +1,4 @@
-"""嵌入物化服务单测：三类脏行增量推进、不可见行清向量、全量重嵌与维度护栏。"""
+"""嵌入物化服务单测：三类脏行增量推进、不可见行清向量、空闲短路、全量重嵌与维度护栏。"""
 
 from contextlib import ExitStack, asynccontextmanager
 from typing import Any
@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from app.constants.kb import KB_EMBEDDING_DIMS
 from app.core.clock import utc_now
 from app.core.database import Base
+from app.core.exceptions import UnprocessableEntityError
 from app.models.kb import (
     KbImageAsset,
     KbKnowledgePoint,
@@ -60,13 +61,17 @@ def _embed_stub(dims: int = KB_EMBEDDING_DIMS) -> MagicMock:
     return embed
 
 
-def _patches(embed: MagicMock) -> list[Any]:
+def _lock_patch() -> Any:
     @asynccontextmanager
     async def fake_lock(*args: Any, **kwargs: Any):
         yield True
 
+    return patch("app.services.kb.index_service.redis_lock", side_effect=fake_lock)
+
+
+def _patches(embed: MagicMock) -> list[Any]:
     return [
-        patch("app.services.kb.index_service.redis_lock", side_effect=fake_lock),
+        _lock_patch(),
         patch(
             "app.services.kb.index_service.build_embedding_client",
             new=AsyncMock(return_value=embed),
@@ -247,16 +252,45 @@ async def test_incremental_disabled_source_clears_vector(
 
 
 async def test_incremental_nothing_dirty_skips_embed(session: AsyncSession) -> None:
+    """空闲轮不出网：模型解析与维度探测都在脏行计数之后。"""
     embed = _embed_stub()
+    build_client = AsyncMock(return_value=embed)
     with ExitStack() as stack:
-        for p in _patches(embed):
-            stack.enter_context(p)
+        stack.enter_context(_lock_patch())
+        stack.enter_context(
+            patch(
+                "app.services.kb.index_service.build_embedding_client",
+                new=build_client,
+            )
+        )
         stats = await index_service.run_index(session)
 
     assert stats["dirtyPoints"] == 0
     assert stats["dirtySegments"] == 0
     assert stats["dirtyImages"] == 0
+    build_client.assert_not_awaited()
+    embed.discover_dims.assert_not_awaited()
     embed.embed_batched.assert_not_awaited()
+
+
+async def test_incremental_nothing_dirty_ignores_missing_model(
+    session: AsyncSession,
+) -> None:
+    """无脏行时模型未配置不报 noModelConfigured：有待物化数据才暴露配置问题。"""
+    with ExitStack() as stack:
+        stack.enter_context(_lock_patch())
+        stack.enter_context(
+            patch(
+                "app.services.kb.index_service.build_embedding_client",
+                new=AsyncMock(
+                    side_effect=UnprocessableEntityError("知识库设置未配置 embedding 模型角色")
+                ),
+            )
+        )
+        stats = await index_service.run_index(session)
+
+    assert "noModelConfigured" not in stats
+    assert stats["dirtyPoints"] == 0
 
 
 # ---------------------------------------------------------------------------
@@ -329,3 +363,33 @@ async def test_force_rebuild_marks_all_and_drains(session: AsyncSession) -> None
     assert clean_point.embedding_dirty is False
     assert dirty_segment.embedding is not None
     assert dirty_segment.embedding_dirty is False
+
+
+async def test_force_rebuild_without_model_leaves_rows_clean(session: AsyncSession) -> None:
+    """全量重嵌在模型校验通过前不置脏：模型未配置时是干净的 no-op。"""
+    media = await _seed_media(session)
+    point = KbKnowledgePoint(
+        source_id=media.source_id,
+        media_id=media.id,
+        point_type="theorem",
+        title="已物化卡",
+        body="内容",
+        excerpt="摘",
+        status="published",
+        embedding_dirty=False,
+        embedding=[0.0] * 8,
+    )
+    session.add(point)
+    await session.commit()
+
+    with _lock_patch(), patch(
+        "app.services.kb.index_service.build_embedding_client",
+        new=AsyncMock(
+            side_effect=UnprocessableEntityError("知识库设置未配置 embedding 模型角色")
+        ),
+    ):
+        stats = await index_service.run_index(session, force_rebuild=True)
+
+    assert stats == {"noModelConfigured": 1}
+    await session.refresh(point)
+    assert point.embedding_dirty is False
